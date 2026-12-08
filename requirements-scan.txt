@@ -1,0 +1,6 @@
+pandas
+numpy
+requests
+ccxt
+tradingview-ta
+feedparser

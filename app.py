@@ -2,8 +2,12 @@
 دستیار تحلیل بازار — نسخه‌ی موبایل‌محور و کاملاً فارسی (راست‌چین)
 اجرا:  streamlit run app.py     (کنار فایل crypto_analyzer.py)
 """
+import base64
+import datetime as dt
 import html
+import json
 import time
+import zlib
 import streamlit as st
 import crypto_analyzer as ca
 
@@ -72,7 +76,9 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 # ==== HTML BUILDERS START ====
 FA = str.maketrans("0123456789.,", "۰۱۲۳۴۵۶۷۸۹٫٬")
-LABEL = {"BUY": ("خرید", "buy"), "SELL": ("فروش / خروج", "sell"), "HOLD": ("صبر", "hold")}
+LABEL = {"BUY": ("خرید", "buy"), "SELL": ("فروش / خروج", "sell"), "HOLD": ("صبر", "hold"),
+         "SHORT": ("شورت", "sell")}
+SIDE = {"spot": "اسپات", "long": "لانگ تعهدی", "short": "شورت تعهدی"}
 FGFA = {"Extreme Fear": "ترس شدید", "Fear": "ترس", "Neutral": "خنثی", "Greed": "طمع", "Extreme Greed": "طمع شدید"}
 TVTXT = {1: "خرید قوی", 0.5: "خرید", 0: "خنثی", -0.5: "فروش", -1: "فروش قوی"}
 
@@ -97,8 +103,19 @@ def num(x):
     return ltr(fa(s))
 
 
+def qnum(x):
+    s = f"{x:,.0f}" if x >= 1000 else (f"{x:,.2f}" if x >= 1 else (f"{x:.4f}" if x >= 0.01 else f"{x:.6f}"))
+    return ltr(fa(s))
+
+
 def pct(x, sign=True):
     return ltr(fa(f"{x:+.1f}" if sign else f"{x:.1f}") + "٪")
+
+
+def money(x, usd):
+    if usd:
+        return num(x * usd) + " تومان"
+    return ltr(fa(f"{x:,.4f}" if x < 1 else f"{x:,.2f}")) + " $"
 
 
 def why(r):
@@ -106,6 +123,8 @@ def why(r):
     p = [f"روند {i['trend']}", f"RSI {fa(round(i['rsi']))}", f"MACD {i['macd']}"]
     if r["n"] >= 8:
         p.append(f"بک‌تست: {fa(round(r['win'] * 100))}٪ موفق از {fa(r['n'])} سیگنال")
+    if r.get("fscore") is not None:
+        p.append(f"فاندامنتال {fa(round(r['fscore']))}")
     if r["tv"] is not None:
         p.append("TradingView: " + TVTXT[r["tv"]])
     return " · ".join(p)
@@ -122,20 +141,119 @@ def buy_card(r, usd, cap_usd):
         f'<div class="card buy"><div class="top"><span class="name">{esc(r["asset"])}</span>{pill("BUY")}</div>'
         f'<div class="conf"><div class="bar"><i style="width:{min(100, int(r["conf"]))}%"></i></div>'
         f'<span>اطمینان {fa(int(r["conf"]))}٪</span></div>'
+        f'<div class="tip" style="margin:8px 0">✅ پیشنهاد: حدود <b>{qnum(r["qty"])} واحد {esc(r["asset"])}</b> بخر '
+        f'(معادل {num(r["value"] * usd)} تومان)</div>'
         f'<div class="grid">'
-        f'<div><small>قیمت فعلی (تومان)</small><b>{num(r["price"] * usd)}</b></div>'
+        f'<div><small>🔢 تعداد واحد برای خرید</small><b>{qnum(r["qty"])}</b><em>مبلغ ورود ÷ قیمت</em></div>'
+        f'<div><small>💰 مبلغ ورود (تومان)</small><b>{num(r["value"] * usd)}</b><em>{pct(r["value"] / cap_usd * 100, False)} از سرمایه</em></div>'
+        f'<div><small>قیمت فعلی هر واحد (تومان)</small><b>{num(r["price"] * usd)}</b></div>'
         f'<div><small>🛑 حد ضرر (تومان)</small><b class="neg">{num(r["stop"] * usd)}</b><em>{pct((r["stop"] / e - 1) * 100)}</em></div>'
         f'<div><small>🎯 هدف (تومان)</small><b class="pos">{num(r["target"] * usd)}</b><em>{pct((r["target"] / e - 1) * 100)}</em></div>'
-        f'<div><small>💰 مبلغ ورود (تومان)</small><b>{num(r["value"] * usd)}</b><em>{pct(r["value"] / cap_usd * 100, False)} سرمایه</em></div>'
-        f'<div style="grid-column:1/3"><small>⚠️ حداکثر زیان اگه حد ضرر بخوره (تومان)</small>'
-        f'<b class="neg">{num(r["loss"] * usd)}</b><em>{pct(r["loss"] / cap_usd * 100, False)} از کل سرمایه</em></div>'
-        f'</div><div class="why">{esc(why(r))}</div></div>')
+        f'<div><small>⚠️ حداکثر زیان (تومان)</small><b class="neg">{num(r["loss"] * usd)}</b><em>{pct(r["loss"] / cap_usd * 100, False)} از کل سرمایه</em></div>'
+        f'</div><div class="why">💡 «مبلغ ورود» یعنی پولی که برای خرید این ارز خرج می‌کنی؛ طوری حساب شده که اگر حد ضرر خورد، '
+        f'فقط «حداکثر زیان» بالا را از دست بدهی. {esc(why(r))}</div></div>')
+
+
+def margin_card(r, side, sg, pl, usd, cap_usd):
+    cls = "buy" if side == "long" else "sell"
+    word = "لانگ" if side == "long" else "شورت"
+    e = sg["entry"]
+    return (
+        f'<div class="card {cls}"><div class="top"><span class="name">{esc(r["asset"])}</span>'
+        f'<span class="pill {cls}">{word} · اهرم {fa(int(pl["lev"]))}×</span></div>'
+        f'<div class="conf"><div class="bar"><i style="width:{min(100, int(sg["conf"]))}%"></i></div>'
+        f'<span>اطمینان {fa(int(sg["conf"]))}٪</span></div>'
+        f'<div class="tip" style="margin:8px 0">✅ پیشنهاد: پوزیشن <b>{word}</b> به ارزش {num(pl["notional"] * usd)} تومان '
+        f'(حدود {qnum(pl["qty"])} واحد {esc(r["asset"])}) با اهرم {fa(int(pl["lev"]))}×؛ مارجین لازم {num(pl["margin"] * usd)} تومان</div>'
+        f'<div class="grid">'
+        f'<div><small>قیمت ورود (تومان)</small><b>{num(e * usd)}</b></div>'
+        f'<div><small>💰 مارجین (وثیقه) (تومان)</small><b>{num(pl["margin"] * usd)}</b><em>{pct(pl["margin"] / cap_usd * 100, False)} از سرمایه</em></div>'
+        f'<div><small>🛑 حد ضرر (تومان)</small><b class="neg">{num(sg["stop"] * usd)}</b><em>{pct((sg["stop"] / e - 1) * 100)}</em></div>'
+        f'<div><small>🎯 هدف (تومان)</small><b class="pos">{num(sg["target"] * usd)}</b><em>{pct((sg["target"] / e - 1) * 100)}</em></div>'
+        f'<div><small>☠️ قیمت لیکوئید (تقریبی)</small><b class="neg">{num(pl["liq"] * usd)}</b><em>{pct((pl["liq"] / e - 1) * 100)}</em></div>'
+        f'<div><small>⚠️ حداکثر زیان (تومان)</small><b class="neg">{num(pl["loss"] * usd)}</b><em>{pct(pl["loss"] / cap_usd * 100, False)} از کل سرمایه</em></div>'
+        f'</div><div class="why">💡 حد ضرر عمداً خیلی زودتر از قیمت لیکوئید فعال می‌شود. قیمت لیکوئید تقریبی است؛ '
+        f'عدد دقیق را در صرافی خودت ببین و حد ضرر را همان لحظه ثبت کن. {esc(why(r))}</div></div>')
+
+
+def trade_card(t, cur, usd, sig=None):
+    side = t.get("sd", "spot")
+    e, s, tg, q = t["e"], t["s"], t["t"], t["q"]
+    lev = t.get("lv", 1) or 1
+    sgn = -1 if side == "short" else 1
+    status, cls, pnl, prog = "قیمت هنوز به‌روز نشده (دکمه‌ی «به‌روزرسانی قیمت‌ها» را بزن)", "hold", None, 0
+    if cur:
+        pnl = sgn * (cur / e - 1) * 100
+        prog = max(0, min(100, (cur - s) / (tg - s) * 100)) if tg != s else 0
+        hit_stop = cur >= s if side == "short" else cur <= s
+        hit_tg = cur <= tg if side == "short" else cur >= tg
+        lq = t.get("lq")
+        near_liq = bool(lq) and ((side == "long" and cur <= lq * 1.1) or (side == "short" and cur >= lq * 0.9))
+        if near_liq:
+            status, cls = "🚨 نزدیک قیمت لیکوئید است! همین حالا بررسی کن", "sell"
+        elif hit_stop:
+            status, cls = "🛑 به حد ضرر رسید؛ طبق برنامه ببند", "sell"
+        elif hit_tg:
+            status, cls = "🎯 به هدف رسید؛ سود را بردار", "buy"
+        else:
+            status, cls = "در جریان ✅", "hold"
+    warn = ""
+    if sig == "SELL" and side in ("spot", "long"):
+        warn = "⚠️ آخرین تحلیل برای این ارز «فروش / خروج» است؛ به خروج فکر کن."
+    if sig == "BUY" and side == "short":
+        warn = "⚠️ آخرین تحلیل برای این ارز «خرید» است؛ شورت را با احتیاط نگه دار."
+    box = "note" if cls == "sell" else "tip"
+    pcls = "sell" if side == "short" else "buy"
+    label = SIDE[side] + (f" · اهرم {fa(int(lev))}×" if side != "spot" else "")
+    pnl_txt = "—" if pnl is None else pct(pnl) + (f" (با اهرم {pct(pnl * lev)})" if side != "spot" else "")
+    pnl_cls = "" if pnl is None else ("pos" if pnl >= 0 else "neg")
+    return (
+        f'<div class="card"><div class="top"><span class="name">{esc(t["a"])}</span><span class="pill {pcls}">{label}</span></div>'
+        f'<div class="{box}" style="margin:8px 0">{status}</div>'
+        + (f'<div class="note" style="margin:6px 0">{warn}</div>' if warn else "")
+        + f'<div class="conf"><span>حد ضرر</span><div class="bar"><i style="width:{int(prog)}%"></i></div><span>هدف</span></div>'
+        f'<div class="grid">'
+        f'<div><small>قیمت ورود</small><b>{money(e, usd)}</b></div>'
+        f'<div><small>قیمت فعلی</small><b>{money(cur, usd) if cur else "—"}</b></div>'
+        f'<div><small>سود / زیان</small><b class="{pnl_cls}">{pnl_txt}</b></div>'
+        f'<div><small>تعداد واحد</small><b>{qnum(q)}</b><em>ثبت: {fa(esc(t.get("d", "")))}</em></div>'
+        f'<div><small>🛑 حد ضرر</small><b class="neg">{money(s, usd)}</b></div>'
+        f'<div><small>🎯 هدف</small><b class="pos">{money(tg, usd)}</b></div>'
+        f'</div></div>')
 
 
 def list_row(r, usd):
     note = f'<small>{esc(r["note"])}</small>' if r["note"] else ""
     return (f'<div class="rowl"><b>{esc(r["asset"])}</b>{pill(r["action"])}'
             f'<span>امتیاز {ltr(fa(round(r["score"])))}</span><span>{num(r["price"] * usd)} تومان</span>{note}</div>')
+
+
+def news_html(r):
+    items = r.get("news_items") or []
+    return "".join(f'<div class="term"><span>📰 {esc(t)} <em>({fa(int(a))} ساعت پیش)</em></span></div>' for t, a in items)
+
+
+def proj_html(r):
+    p = r.get("proj")
+    if not p:
+        return ""
+    bits = []
+    if p.get("cats"):
+        bits.append("دسته: " + "، ".join(esc(c) for c in p["cats"]))
+    if p.get("genesis"):
+        bits.append("سال شروع: " + fa(esc(str(p["genesis"])[:4])))
+    if p.get("twitter"):
+        bits.append("فالوور توییتر: " + fa(f"{int(p['twitter']):,}"))
+    if p.get("github"):
+        bits.append("گیت‌هاب: " + esc(p["github"].replace("https://", "")))
+    if p.get("home"):
+        bits.append("سایت: " + esc(p["home"].replace("https://", "").replace("http://", "")[:40]))
+    out = '<div class="kv"><span>اطلاعات پروژه<small>از CoinGecko، فقط برای کاندیدها</small></span><b></b></div>'
+    out += "".join(f'<div class="term"><span>• {b}</span></div>' for b in bits)
+    if p.get("desc"):
+        out += (f'<div class="term"><span dir="ltr" style="display:block;text-align:left">{esc(p["desc"])}</span>'
+                f'<em>(توضیح انگلیسی پروژه)</em></div>')
+    return out
 
 
 def kv(label, hint, value):
@@ -151,6 +269,13 @@ def detail_card(r):
     else:
         bt = "سابقه‌ی کافی نیست"
     note = f'<div class="note">⚠️ {esc(r["note"])}</div>' if r["note"] else ""
+    sh = r.get("short") or {}
+    short_line = ""
+    if sh.get("action") == "SHORT":
+        short_line = kv("شورت تعهدی", "فقط برای معامله‌ی اهرمی", "✅ سیگنال دارد")
+    elif sh.get("note"):
+        short_line = kv("شورت تعهدی", "فقط برای معامله‌ی اهرمی", esc(sh["note"]))
+    fnotes = "".join(f'<div class="term"><span>• {esc(fa(n))}</span></div>' for n in r.get("fnotes", []))
     return (
         f'<div class="card"><div class="top"><span class="name">{esc(r["asset"])}</span>{pill(r["action"])}</div>{note}'
         + kv("روند", "میانگین‌های ۲۰ / ۵۰ / ۲۰۰ روزه", i["trend"])
@@ -160,12 +285,91 @@ def detail_card(r):
         + kv("امتیاز روزانه / هفتگی", "از منفی ۱۰۰ تا مثبت ۱۰۰", ltr(fa(round(r["dscore"])) + " / " + fa(round(r["wscore"]))))
         + kv("نظر TradingView", "جمع‌بندی ۲۶ اندیکاتور", "نامشخص" if r["tv"] is None else TVTXT[r["tv"]])
         + kv("بک‌تست", "عملکرد همین سیگنال در گذشته‌ی همین ارز", bt)
+        + kv("فاندامنتال", "نقدشوندگی، رقیق‌شدن، اندازه، TVL، توسعه‌دهنده (از منفی ۱۰۰ تا ۱۰۰)", ltr(fa(round(r.get("fscore", 0)))))
+        + fnotes
         + kv("اخبار مرتبط", "تعداد تیترهای پیداشده", fa(r["news"]))
+        + news_html(r)
+        + (kv("آنچین (CryptoQuant)", "مثبت = ورود به صرافی‌ها = فشار فروش", ltr(fa(f"{r['onz']:+.2f}"))) if r.get("onz") is not None else "")
+        + proj_html(r)
+        + short_line
         + '</div>')
 # ==== HTML BUILDERS END ====
 
 
-def run_analysis(n, custom, use_tv, use_news, gold_on, bar):
+def event_banner(hours=48):
+    ev = ca.events_ahead(hours=hours)
+    if not ev:
+        return ""
+    rows = []
+    for nme, w, h in ev[:3]:
+        t = w + dt.timedelta(hours=3, minutes=30)
+        left = f"تا {fa(int(h))} ساعت دیگر" if h >= 0 else "تازه برگزار شده"
+        rows.append(f"• {esc(nme)} — {fa(t.strftime('%Y-%m-%d %H:%M'))} به وقت تهران ({left})")
+    return ('<div class="note">📅 <b>رویدادهای مهم پیش رو:</b><br>' + "<br>".join(rows) +
+            '<br>نزدیک این رویدادها نوسان شدید و ناگهانی است؛ ورود جدید (به‌خصوص کوتاه‌مدت و تعهدی) پرخطر است و ابزار در آن بازه '
+            'سیگنال کوتاه‌مدت و تعهدی جدید نمی‌دهد.</div>')
+
+
+# ---------------------- ذخیره‌ی معاملات (در لینک برنامه، فقط روی گوشی خودت) ----------------------
+def enc_trades(tr):
+    raw = json.dumps(tr, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(zlib.compress(raw)).decode()
+
+
+def dec_trades(v):
+    try:
+        out = json.loads(zlib.decompress(base64.urlsafe_b64decode(v.encode())).decode("utf-8"))
+        return out if isinstance(out, list) else []
+    except Exception:
+        return []
+
+
+def save_trades():
+    tr = st.session_state.get("trades", [])
+    try:
+        if tr:
+            st.query_params["t"] = enc_trades(tr)
+        elif "t" in st.query_params:
+            del st.query_params["t"]
+    except Exception:
+        pass
+
+
+if "trades" not in st.session_state:
+    try:
+        _v = st.query_params.get("t", "")
+    except Exception:
+        _v = ""
+    st.session_state["trades"] = dec_trades(_v) if _v else []
+
+
+def add_trade(t):
+    tr = st.session_state["trades"]
+    if any(x["a"] == t["a"] and x.get("sd", "spot") == t.get("sd", "spot") for x in tr):
+        st.toast("این معامله قبلاً ثبت شده ✅")
+        return
+    t["d"] = time.strftime("%Y-%m-%d")
+    for k in ("e", "s", "t", "q", "lq"):
+        if k in t:
+            t[k] = float(f"{t[k]:.8g}")
+    tr.append(t)
+    save_trades()
+    st.toast("در «معاملات من» ثبت شد ✅")
+
+
+def live_price(sym):
+    if sym == "طلا":
+        df = ca.fetch_gold()
+        return float(df.close.iloc[-1]) if df is not None and len(df) else None
+    df = ca.nobitex_ohlcv(sym)
+    if df is None:
+        ex = ca.get_exchange()
+        df = ca.fetch_ohlcv(ex, sym) if ex else None
+    return float(df.close.iloc[-1]) if df is not None and len(df) else None
+
+
+# ------------------------------ تحلیل ------------------------------
+def run_analysis(n, custom, use_tv, use_news, gold_on, deep, bar, cq_key=""):
     ex = ca.get_exchange()
     mk = ca.fetch_markets()
     mk_by = {x["symbol"].upper(): x for x in (mk or [])}
@@ -177,89 +381,217 @@ def run_analysis(n, custom, use_tv, use_news, gold_on, bar):
         coins, mk_by = ca.nobitex_coin_list(n)
     news = ca.load_news() if use_news else []
     fg_val, fg_txt = ca.fear_greed()
-    rows, total = [], len(coins) + (1 if gold_on else 0)
+    macro = ca.macro_mood(news) if news else None
+    onc = ca.cq_onchain(cq_key) if cq_key else {}
+    llama = ca.llama_protocols() if deep else {}
+    rows, ctx, total = [], {}, len(coins) + (1 if gold_on else 0)
 
-    def add(sym, a, d, tv, nh):
-        rows.append(dict(asset=sym, price=a["price"], action=d["action"], score=d["total"], conf=d["conf"],
-                         note=d["note"], entry=d["entry"], stop=d["stop"], target=d["target"],
-                         win=a["bt"]["win"], n=a["bt"]["n"], reliable=a["bt"]["reliable"], tv=tv,
-                         dscore=a["d"], wscore=a["w"], info=a["info"], news=nh))
+    def build(sym, a, ns, nh, tv, fs, fn, cov, cx=None, ni=None):
+        d = ca.decide(a, fs, ns, tv, fg_val, cx)
+        sh = ca.decide_short(a, fs, ns, tv, fg_val, cx)
+        return dict(asset=sym, price=a["price"], action=d["action"], score=d["total"], conf=d["conf"], note=d["note"],
+                    entry=d["entry"], stop=d["stop"], target=d["target"], win=a["bt"]["win"], n=a["bt"]["n"],
+                    reliable=a["bt"]["reliable"], tv=tv, dscore=a["d"], wscore=a["w"], info=a["info"], news=nh,
+                    fscore=fs, fnotes=fn, fcov=cov, short=sh,
+                    news_items=ni or [], onz=(cx or {}).get("onchain_z"))
 
     for i, c in enumerate(coins):
         sym = c["symbol"].upper()
         bar.progress(i / total, text=f"در حال تحلیل {sym} ({i + 1} از {total})")
         a = ca.analyze(ca.get_ohlcv(ex, sym))
         if a:
+            row = mk_by.get(sym)
+            ll = ca.match_llama(llama, row, sym)
+            fs, fn, cov = ca.fund_analysis(row, ll, None)
             ns, nh = ca.news_score(news, c["name"], sym)
             tv = ca.tv_reco(sym) if use_tv else None
-            add(sym, a, ca.decide(a, ca.fund_score(mk_by.get(sym)), ns, tv, fg_val), tv, nh)
+            cx = {"onchain_z": onc.get(sym)}
+            ni = ca.news_hits(news, c["name"], sym)
+            rows.append(build(sym, a, ns, nh, tv, fs, fn, cov, cx, ni))
+            ctx[sym] = (a, ns, nh, tv, row, ll, cx, ni)
         time.sleep(ex.rateLimit / 1000 if ex else 0.3)
+
+    if deep:   # فاندامنتال عمیق (فعالیت توسعه‌دهنده) فقط برای کاندیدها، به‌خاطر محدودیت نرخ
+        cands = [r for r in rows if r["action"] == "BUY" or r["short"]["action"] == "SHORT"][:8]
+        for j, r in enumerate(cands):
+            bar.progress(len(coins) / total, text=f"فاندامنتال عمیق {r['asset']} ({j + 1} از {len(cands)})")
+            a, ns, nh, tv, row, ll, cx, ni = ctx[r["asset"]]
+            if row and row.get("id"):
+                dev = ca.dev_data(row["id"])
+                if dev:
+                    fs, fn, cov = ca.fund_analysis(row, ll, dev)
+                    r.update(build(r["asset"], a, ns, nh, tv, fs, fn, cov, cx, ni))
+                    r["proj"] = dev
+                time.sleep(4)
+
     if gold_on:
         bar.progress(len(coins) / total, text="در حال تحلیل طلا")
         a = ca.analyze(ca.fetch_gold())
         if a:
             tv = ca.tv_reco("XAUUSD", gold=True) if use_tv else None
-            add("طلا", a, ca.decide(a, 0, 0, tv, None), tv, 0)
+            g = build("طلا", a, 0, 0, tv, 0.0, ["طلا فاندامنتال ارز دیجیتال ندارد"], 0)
+            g["short"] = dict(action="HOLD", total=0, conf=0, note="تعهدی برای طلا پشتیبانی نمی‌شود",
+                              entry=a["price"], stop=a["price"], target=a["price"])
+            rows.append(g)
     bar.progress(1.0, text="تمام شد ✅")
-    return dict(rows=rows, fg=(fg_val, fg_txt), at=time.strftime("%H:%M  %Y-%m-%d"))
+    return dict(rows=rows, fg=(fg_val, fg_txt), at=time.strftime("%H:%M  %Y-%m-%d"), macro=macro)
+
+
+def run_short(coins, tf, use_tv, fee, bar, cq_key=""):
+    ex = ca.get_exchange()
+    fg_val, _ = ca.fear_greed()
+    onc = ca.cq_onchain(cq_key) if cq_key else {}
+    blk = ca.event_block()
+    rows = []
+    for i, sym in enumerate(coins):
+        bar.progress(i / len(coins), text=f"در حال تحلیل {sym} ({i + 1} از {len(coins)})")
+        a = ca.analyze_tf(ca.get_ohlcv(ex, sym, tf), tf, fee)
+        if a:
+            tv = ca.tv_reco(sym, tf=tf) if use_tv else None
+            cx = dict(event=blk, funding=ca.funding_rate(sym), onchain_z=onc.get(sym))
+            rows.append(dict(asset=sym, a=a, tv=tv, sig=ca.decide_intraday(a, tv, fg_val, fee, cx)))
+        time.sleep(ex.rateLimit / 1000 if ex else 0.3)
+    bar.progress(1.0, text="تمام شد ✅")
+    return dict(rows=rows, tf=tf, at=time.strftime("%H:%M  %Y-%m-%d"), fee=fee)
 
 
 # ------------------------------ سربرگ ------------------------------
 st.markdown('<div class="hero"><b>📊 دستیار تحلیل بازار</b>'
             '<span>بگو چقدر سرمایه داری؛ بهت می‌گم کی بخری، کجا حد ضرر بذاری و چقدر وارد بشی.</span>'
-            '<div class="tags"><i>🛡 حد ضرر خودکار</i><i>✅ چند فیلتر تایید</i><i>🇮🇷 تومان</i></div></div>',
+            '<div class="tags"><i>🛡 حد ضرر خودکار</i><i>✅ چند فیلتر تایید</i><i>⚡ اسپات و تعهدی</i><i>📒 پیگیری معاملات</i></div></div>',
             unsafe_allow_html=True)
 
 # ------------------------------ تنظیمات ------------------------------
-max_share, risk_total, auto, manual_usd = 20, 3.0, True, 98000
-count, custom_txt, use_tv, use_news, gold_on = 30, "", True, True, True
+def cap_money(x):
+    return fa(f"{x:,.0f}")
+
+
+def _saved_usd():
+    try:
+        v = st.query_params.get("u", "")
+        return float(v) if v else None
+    except Exception:
+        return None
+
+
+if "usd_saved" not in st.session_state:
+    st.session_state["usd_saved"] = _saved_usd()
+
+
+def _on_usd():
+    v = float(st.session_state["usd_manual"])
+    st.session_state["usd_saved"] = v
+    try:
+        st.query_params["u"] = str(int(v))
+    except Exception:
+        pass
+
+
+def remember_usd(v):
+    st.session_state["usd_saved"] = float(v)
+    try:
+        st.query_params["u"] = str(int(v))
+    except Exception:
+        pass
+
+
+max_share, risk_total, auto = 20, 3.0, True
+count, custom_txt, use_tv, use_news, gold_on, deep, lev_cap, fee_pct = 30, "", True, True, True, True, 3, 0.5
+cq_key, extra_margin = "", ""
+try:
+    cq_key = st.secrets.get("CRYPTOQUANT_KEY", "")
+except Exception:
+    cq_key = ""
 with st.expander("⚙️ تنظیمات من", expanded="res" not in st.session_state):
     capital = st.number_input("💰 سرمایه‌ی شما (تومان)", min_value=1_000_000, value=50_000_000, step=5_000_000,
                               help="کل پولی که برای بازار کنار گذاشتی.")
+    st.caption(f"= {cap_money(capital)} تومان")
     risk_pct = st.slider("🛑 ریسک هر معامله (٪ از سرمایه)", 0.25, 3.0, 1.0, 0.25,
                          help="اگه حد ضرر بخوره، حداکثر همین درصد از کل سرمایه‌ات از دست میره. ۱٪ رایج و محتاطانه است.")
+    st.caption(f"یعنی اگر حد ضرر بخورد، حداکثر **{cap_money(capital * risk_pct / 100)} تومان** ({fa(f'{risk_pct:.2f}')}٪ سرمایه) از دست می‌دهی."
+               + (" ⚠️ این عدد برای معامله‌گر تازه‌کار بالاست." if risk_pct > 2 else ""))
+    st.number_input("💵 نرخ تتر/دلار امروز (تومان)", min_value=1000, value=int(st.session_state["usd_saved"] or 98000), step=500,
+                    key="usd_manual", on_change=_on_usd,
+                    help="اگر برنامه خودکار نتواند نرخ را بگیرد، همین عدد استفاده می‌شود و برای دفعه‌ی بعد روی گوشی تو ذخیره می‌ماند.")
+    st.caption("نرخ ذخیره‌شده: " + (cap_money(st.session_state["usd_saved"]) + " تومان" if st.session_state["usd_saved"]
+                                    else "هنوز وارد نکرده‌ای (اگر خودکار نشد، اینجا بزن)"))
     if st.checkbox("تنظیمات پیشرفته"):
         max_share = st.slider("سقف هر معامله (٪ از سرمایه)", 5, 50, 20, 5)
+        st.caption(f"یعنی حداکثر **{cap_money(capital * max_share / 100)} تومان** روی هر ارز." +
+                   (" ⚠️ تمرکز زیاد روی یک ارز." if max_share > 30 else ""))
         risk_total = st.slider("سقف ریسک کل همه‌ی معاملات (٪)", 1.0, 10.0, 3.0, 0.5)
-        auto = st.checkbox("نرخ دلار خودکار از نوبیتکس", value=True)
-        manual_usd = st.number_input("نرخ دلار دستی (تومان)", min_value=1000, value=98000, step=500, disabled=auto)
+        st.caption(f"یعنی اگر همه‌ی معاملات هم‌زمان حد ضرر بخورند، حداکثر **{cap_money(capital * risk_total / 100)} تومان** "
+                   f"({fa(f'{risk_total:.1f}')}٪ سرمایه) از دست می‌دهی." + (" ⚠️ بالاتر از ۵٪ خطرناک است." if risk_total > 5 else ""))
+        lev_cap = st.slider("حداکثر اهرم در تعهدی (×)", 1, 5, 3, 1,
+                            help="اهرم واقعی پیشنهادی همیشه طوری است که لیکوئید خیلی دورتر از حد ضرر باشد و هرگز بیشتر از این سقف نمی‌شود.")
+        st.caption(f"اهرم {fa(lev_cap)}× یعنی هر ۱٪ حرکت قیمت = {fa(lev_cap)}٪ سود یا زیان روی مارجین. "
+                   "نوبیتکس طبق خبرهای منتشرشده تا ۵× (و برای چند ارز تا ۱۰×) می‌دهد؛ ابزار عمداً پایین‌تر پیشنهاد می‌دهد.")
+        fee_pct = st.slider("کارمزد رفت‌وبرگشت در صرافی (٪) — برای کوتاه‌مدت", 0.1, 1.0, 0.5, 0.05,
+                            help="مجموع کارمزد باز و بستن یک معامله. عدد واقعی صرافی‌ات را بگذار؛ سیگنال‌های کوتاه‌مدت بعد از کسر آن بررسی می‌شوند.")
+        st.caption(f"یعنی از هر ۱۰ میلیون تومان معامله، **{cap_money(10_000_000 * fee_pct / 100)} تومان** فقط کارمزد باز و بستن است.")
+        auto = st.checkbox("اول تلاش کن نرخ دلار را خودکار از صرافی‌های ایرانی بگیری", value=True)
         count = st.slider("تعداد ارز برای تحلیل", 10, 100, 30, 10, help="هرچه بیشتر، کندتر.")
+        st.caption(f"{fa(count)} ارز؛ زمان تقریبی تحلیل: {fa(max(1, round(count * 3 / 60)))} تا {fa(max(2, round(count * 6 / 60)))} دقیقه.")
         custom_txt = st.text_input("یا ارزهای دلخواه (با فاصله)", placeholder="BTC ETH SOL")
+        extra_margin = st.text_input("ارزهای تعهدی دیگر که در صرافی‌ات فعالند (با فاصله)", placeholder="مثلاً AVAX LINK",
+                                     help="فقط ارزهایی که برای تعهدی تایید شده‌اند در تب «تعهدی» می‌آیند. اگر ارز دیگری را در صرافی دیدی، اینجا اضافه کن.")
         use_tv = st.checkbox("تایید دوم از TradingView", value=True)
-        use_news = st.checkbox("بررسی اخبار", value=True)
+        use_news = st.checkbox("بررسی اخبار و فضای کلان (فدرال رزرو)", value=True)
+        deep = st.checkbox("فاندامنتال عمیق (TVL، توسعه‌دهنده، اطلاعات پروژه)", value=True)
         gold_on = st.checkbox("طلا هم تحلیل شود", value=True)
+        cq_key = st.text_input("کلید API کوانت (CryptoQuant) — اختیاری", type="password", value=cq_key,
+                               help="داده‌ی آنچین (جریان ورود و خروج صرافی‌ها) فقط برای BTC و ETH. نیاز به حساب CryptoQuant دارد.")
+
+
+def get_usd():
+    """نرخ خودکار از چند صرافی؛ اگر نشد، نرخ ذخیره‌شده‌ی خودت؛ اگر آن هم نبود None."""
+    v, src = (ca.usd_rate_toman(None) if auto else (None, ""))
+    if not v and st.session_state.get("usd_saved"):
+        v, src = float(st.session_state["usd_saved"]), "دستی (ذخیره‌شده)"
+    return v, src
+
 
 go = st.button("🔍 شروع تحلیل", type="primary", use_container_width=True)
 if go:
-    bar = st.progress(0.0, text="شروع... (حدود ۱ تا ۳ دقیقه)")
-    st.session_state["res"] = run_analysis(count, custom_txt.upper().split(), use_tv, use_news, gold_on, bar)
-    st.session_state["usd"] = ca.usd_rate_toman(None if auto else manual_usd)
+    bar = st.progress(0.0, text="شروع... (حدود ۱ تا ۴ دقیقه)")
+    st.session_state["res"] = run_analysis(count, custom_txt.upper().split(), use_tv, use_news, gold_on, deep, bar, cq_key)
+    st.session_state["usd"] = get_usd()
+    seen = st.session_state.setdefault("seen", {})
+    for _r in st.session_state["res"]["rows"]:
+        if _r["action"] == "BUY":
+            seen.setdefault(_r["asset"], {"t": st.session_state["res"]["at"]})
     bar.empty()
 
-tab1, tab2, tab3 = st.tabs(["📊 نتیجه", "🔎 جزئیات", "📖 راهنما"])
+t_spot, t_st, t_mar, t_tr, t_det, t_guide = st.tabs(["📊 اسپات", "⏱ کوتاه‌مدت", "⚡ تعهدی", "📒 معاملات من", "🔎 جزئیات", "📖 راهنما"])
 res = st.session_state.get("res")
 usd, usd_src = st.session_state.get("usd", (None, ""))
 
-with tab1:
+
+def need_usd_box(prefix):
+    st.markdown('<div class="note">💵 نرخ دلار خودکار گرفته نشد. برنامه برای تبدیل سرمایه‌ی تومانی تو به دلار و حساب کردن '
+                'مبلغ ورود و حد ضرر، به این عدد نیاز دارد (دلیلش در تب «راهنما» توضیح داده شده). '
+                'نرخ امروز تتر/دلار را وارد کن:</div>', unsafe_allow_html=True)
+    v = st.number_input("نرخ دلار امروز (تومان)", min_value=1000, value=98000, step=500, key=f"usd_in_{prefix}")
+    if st.button("✅ ثبت نرخ", key=f"usd_btn_{prefix}", use_container_width=True):
+        remember_usd(v)
+        st.session_state["usd"] = (float(v), "دستی (ذخیره‌شده)")
+        st.rerun()
+
+
+with t_spot:
     if not res:
         st.markdown(
             '<div class="card"><b>شروع سریع</b>'
             '<div class="step"><i>۱</i><span>در «تنظیمات من» سرمایه و ریسک مورد نظرت را وارد کن.</span></div>'
             '<div class="step"><i>۲</i><span>دکمه‌ی «شروع تحلیل» را بزن و چند دقیقه صبر کن.</span></div>'
-            '<div class="step"><i>۳</i><span>اگر سیگنال خرید بود، حد ضرر و مبلغ ورود را همان‌جا می‌بینی.</span></div></div>',
+            '<div class="step"><i>۳</i><span>اگر سیگنال خرید بود، بعد از خرید دکمه‌ی «خریدم» را بزن تا در «معاملات من» پیگیری شود.</span></div></div>',
             unsafe_allow_html=True)
     elif not res["rows"]:
         st.markdown('<div class="note">هیچ داده‌ای دریافت نشد. ممکن است صرافی‌ها از این سرور در دسترس نباشند. '
                     'چند دقیقه بعد دوباره امتحان کن یا ارزهای دلخواه (مثل BTC ETH) را در تنظیمات پیشرفته بده.</div>',
                     unsafe_allow_html=True)
     elif not usd:
-        st.markdown('<div class="note">💵 نرخ دلار خودکار گرفته نشد. برنامه برای تبدیل سرمایه‌ی تومانی تو به دلار و حساب کردن '
-                    'مبلغ ورود و حد ضرر، به این عدد نیاز دارد (دلیلش در تب «راهنما» توضیح داده شده). '
-                    'نرخ امروز تتر/دلار را وارد کن:</div>', unsafe_allow_html=True)
-        v = st.number_input("نرخ دلار امروز (تومان)", min_value=1000, value=98000, step=500, key="usd_in")
-        if st.button("✅ ثبت نرخ", key="usd_btn", use_container_width=True):
-            st.session_state["usd"] = (float(v), "دستی")
-            st.rerun()
+        need_usd_box("spot")
     else:
         rows = res["rows"]
         cap_usd = capital / usd
@@ -285,6 +617,16 @@ with tab1:
         if fg_val is not None:
             chips.append(f"😨 ترس و طمع: {fa(fg_val)} ({FGFA.get(fg_txt, esc(fg_txt))})")
         st.markdown('<div class="chips">' + "".join(f"<span>{c}</span>" for c in chips) + "</div>", unsafe_allow_html=True)
+        st.caption("سیگنال‌ها روی کندل‌های بسته‌شده‌ی روزانه حساب می‌شوند؛ پس در طول روز ثابت می‌مانند. قیمت و سطوح با قیمت لحظه‌ای است.")
+        _ev = event_banner()
+        if _ev:
+            st.markdown(_ev, unsafe_allow_html=True)
+        _mc = res.get("macro")
+        if _mc:
+            with st.expander(f"🏛 فضای کلان و فدرال رزرو: {_mc['label']}"):
+                st.caption("تحلیل ساده‌ی کلیدواژه‌ای از تیترهای ۷۲ ساعت اخیر (نرخ بهره، تورم، تعرفه، اطلاعیه‌های فدرال رزرو)؛ معنی خبر را نمی‌فهمد.")
+                st.markdown("".join(f'<div class="term"><span>• {esc(t)}</span></div>' for t in _mc["titles"]) or "تیتر مرتبطی پیدا نشد.",
+                            unsafe_allow_html=True)
 
         if not buys:
             st.markdown('<div class="note">🕒 الان هیچ سیگنال خرید مطمئنی نیست. صبر کردن هم یک تصمیم درست است؛ '
@@ -292,12 +634,30 @@ with tab1:
                         unsafe_allow_html=True)
         else:
             st.markdown("#### 🟢 سیگنال‌های خرید")
-            st.markdown("".join(buy_card(r, usd, cap_usd) for r in buys), unsafe_allow_html=True)
+            for r in buys:
+                st.markdown(buy_card(r, usd, cap_usd), unsafe_allow_html=True)
+                if st.button(f"✅ خریدمش؛ ثبت در «معاملات من» ({r['asset']})", key=f"bought_{r['asset']}",
+                             use_container_width=True):
+                    add_trade(dict(a=r["asset"], sd="spot", e=r["entry"], s=r["stop"], t=r["target"], q=r["qty"]))
             st.markdown('<div class="tip">📌 برای ثبت سفارش قدم‌به‌قدم، تب «راهنما ← چطور سفارش بدهم؟» را بخوان. '
                         'حد ضرر را همان لحظه‌ی خرید ثبت کن.</div>', unsafe_allow_html=True)
             tot_pct = fa(f"{sum(r['loss'] for r in buys) / cap_usd * 100:.2f}")
-            st.caption(f"مجموع ریسک همه‌ی خریدها: {tot_pct}٪ سرمایه "
-                       f"(سقف تو: {fa(risk_total)}٪). حد ضرر را همان لحظه‌ی خرید در صرافی ثبت کن.")
+            st.caption(f"مجموع ریسک همه‌ی خریدها: {tot_pct}٪ سرمایه (سقف تو: {fa(risk_total)}٪).")
+
+        by = {r["asset"]: r for r in rows}
+        now_buy = {r["asset"] for r in buys}
+        gone = [(k, v) for k, v in st.session_state.get("seen", {}).items() if k not in now_buy]
+        if gone:
+            with st.expander(f"🕘 سیگنال‌های خرید قبلی که الان نیستند ({fa(len(gone))})"):
+                st.caption("این ارزها قبلاً در همین نشست «خرید» بودند ولی تحلیل جدید دیگر تایید نکرد. اگر قبلاً خریدی، "
+                           "در «معاملات من» ثبت کن تا با حد ضرر و هدف خودش پیگیری شود.")
+                items = []
+                for k, v in gone:
+                    cur = by.get(k)
+                    why_now = (LABEL[cur["action"]][0] + (" — " + cur["note"] if cur["note"] else "")) if cur else "در این تحلیل نبود"
+                    items.append(f'<div class="rowl"><b>{esc(k)}</b><span>اولین بار: {fa(esc(v["t"]))}</span>'
+                                 f'<small>الان: {esc(why_now)}</small></div>')
+                st.markdown("".join(items), unsafe_allow_html=True)
 
         with st.expander(f"⚪ صبر ({fa(len(holds))})"):
             st.markdown("".join(list_row(r, usd) for r in holds) or "—", unsafe_allow_html=True)
@@ -305,12 +665,210 @@ with tab1:
             st.caption("اگه این ارزها را داری، شرایط تکنیکالشان ضعیف است؛ خروج یا کم کردن حجم را بررسی کن.")
             st.markdown("".join(list_row(r, usd) for r in sells) or "—", unsafe_allow_html=True)
 
-with tab2:
+with t_st:
+    st.markdown('<div class="note">⏱ معامله‌ی ساعتی و روزانه سخت‌ترین نوع معامله است: کارمزد و نوسان‌های تصادفی سهم بزرگی از سود را می‌خورند '
+                'و بیشتر معامله‌گران خرد در آن ضرر می‌کنند. این بخش فقط سیگنال‌هایی می‌دهد که در گذشته <b>بعد از کارمزد</b> هم جواب '
+                'داده‌اند؛ پس بیشتر وقت‌ها «هیچ سیگنالی نیست» و این طبیعی است. قبل از شروع، تب «راهنما ← معامله‌ی کوتاه‌مدت» را بخوان.</div>',
+                unsafe_allow_html=True)
+    _ev = event_banner()
+    if _ev:
+        st.markdown(_ev, unsafe_allow_html=True)
+    tfc = st.radio("بازه‌ی معامله", ["۱ ساعته (چند ساعت)", "۴ ساعته (حدود یک روز)"], horizontal=True, key="st_tf")
+    tfk = "1h" if tfc.startswith("۱") else "4h"
+    mode = st.radio("نوع معامله", ["اسپات (فقط خرید)", "تعهدی (لانگ و شورت)"], horizontal=True, key="st_mode")
+    n_st = st.slider("تعداد ارز", 5, 30, 12, 1, key="st_n", help="هرچه بیشتر، کندتر.")
+    if st.button("⏱ تحلیل کوتاه‌مدت", key="st_go", use_container_width=True):
+        base = [r["asset"] for r in res["rows"] if r["asset"] != "طلا"] if res else []
+        if not base:
+            base = [c["symbol"].upper() for c in ca.nobitex_coin_list(n_st)[0]]
+        bar2 = st.progress(0.0, text="شروع...")
+        if mode.startswith("تعهدی"):
+            allowed0 = ca.MARGIN_COINS | set(extra_margin.upper().split())
+            base = [x for x in base if x in allowed0] + [x for x in sorted(allowed0) if x not in base]
+        st.session_state["st_res"] = run_short(base[:n_st], tfk, use_tv, fee_pct / 100, bar2, cq_key)
+        if not st.session_state.get("usd") or not st.session_state["usd"][0]:
+            st.session_state["usd"] = get_usd()
+        bar2.empty()
+        usd, usd_src = st.session_state.get("usd", (None, ""))
+    sres = st.session_state.get("st_res")
+    if sres:
+        if not usd:
+            need_usd_box("st")
+        elif not sres["rows"]:
+            st.markdown('<div class="note">داده‌ی ساعتی دریافت نشد. چند دقیقه بعد دوباره امتحان کن.</div>', unsafe_allow_html=True)
+        else:
+            cap_usd = capital / usd
+            margin_mode = mode.startswith("تعهدی")
+            items = []
+            for x in sres["rows"]:
+                for side in ("long", "short"):
+                    d = x["sig"][side]
+                    if d["action"] != "HOLD" and (side == "long" or margin_mode) and \
+                            (not margin_mode or x["asset"] in ca.MARGIN_COINS | set(extra_margin.upper().split())):
+                        items.append((x, side, d))
+            items.sort(key=lambda z: -z[2]["conf"])
+            plans = []
+            for x, side, d in items:
+                if margin_mode:
+                    pl = ca.margin_plan(cap_usd, risk_pct, d["entry"], d["stop"], side, lev_cap, max_share / 100)
+                else:
+                    q, v, l = ca.position(cap_usd, risk_pct, d["entry"], d["stop"], max_share / 100)
+                    pl = dict(qty=q, value=v, loss=l)
+                if pl:
+                    plans.append((x, side, d, pl))
+            tot = sum(p[3]["loss"] for p in plans)
+            sc = min(1.0, cap_usd * risk_total / 100 / tot) if tot else 1.0
+            for _, _, _, pl in plans:
+                for k in ("notional", "margin", "qty", "loss", "value"):
+                    if k in pl:
+                        pl[k] *= sc
+            nl = sum(1 for p in plans if p[1] == "long")
+            ns_ = sum(1 for p in plans if p[1] == "short")
+            st.markdown(
+                f'<div class="tiles"><div class="tile buy"><b>{fa(nl)}</b><small>📈 خرید / لانگ</small></div>'
+                f'<div class="tile sell"><b>{fa(ns_)}</b><small>📉 شورت</small></div></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="chips"><span>🕒 {fa(sres["at"])}</span><span>⏱ بازه: {"۱ ساعته" if sres["tf"] == "1h" else "۴ ساعته"}</span>'
+                        f'<span>💸 کارمزد رفت‌وبرگشت: {fa(f"{sres["fee"] * 100:.2f}")}٪</span></div>', unsafe_allow_html=True)
+            if not plans:
+                st.markdown('<div class="note">🕒 الان هیچ سیگنال کوتاه‌مدت مطمئنی نیست. این یعنی ابزار کار می‌کند؛ '
+                            'معامله‌ی اجباری نکن.</div>', unsafe_allow_html=True)
+            for x, side, d, pl in plans:
+                a = x["a"]
+                btx = a["bts"] if side == "short" else a["bt"]
+                rw = dict(asset=x["asset"], info=a["info"], n=btx["n"], win=btx["win"], tv=x["tv"])
+                if margin_mode:
+                    st.markdown(margin_card(rw, side, d, pl, usd, cap_usd), unsafe_allow_html=True)
+                    tr = dict(a=x["asset"], sd=side, e=d["entry"], s=d["stop"], t=d["target"], q=pl["qty"], lv=pl["lev"], lq=pl["liq"])
+                else:
+                    r2 = dict(rw, price=a["price"], entry=d["entry"], stop=d["stop"], target=d["target"], conf=d["conf"],
+                              qty=pl["qty"], value=pl["value"], loss=pl["loss"])
+                    st.markdown(buy_card(r2, usd, cap_usd), unsafe_allow_html=True)
+                    tr = dict(a=x["asset"], sd="spot", e=d["entry"], s=d["stop"], t=d["target"], q=pl["qty"])
+                st.caption(f"اگر به هدف برسد، سود خالص تقریبی بعد از کارمزد: {fa(f'{d['net'] * 100:.2f}')}٪ از قیمت ورود"
+                           + (" (قبل از اثر اهرم)." if margin_mode else "."))
+                if st.button(f"✅ معامله را باز کردم؛ ثبت ({x['asset']})", key=f"st_{side}_{x['asset']}", use_container_width=True):
+                    add_trade(tr)
+            if plans:
+                st.markdown('<div class="tip">⏰ سیگنال ساعتی بعد از چند ساعت کهنه می‌شود؛ اگر تا آخر همان روز به هدف یا حد ضرر نرسید، ببند. '
+                            'برای تعهدی نوبیتکس طبق اطلاعات منتشرشده، موقعیت تا پایان همان روز معتبر است و بعدش خودکار تمدید می‌شود '
+                            '(با کارمزد و سهم استخر از سود)؛ پس کوتاه‌مدت را قبل از ساعت ۲۴ ببند. '
+                            'قانون روزانه: حداکثر ۳ معامله و اگر ۳٪ سرمایه ضرر کردی، آن روز دیگر معامله نکن.</div>', unsafe_allow_html=True)
+
+with t_mar:
+    st.markdown('<div class="note">⚠️ معامله‌ی تعهدی (اهرمی) ریسک بسیار بیشتری از اسپات دارد: با اهرم، ضرر هم چند برابر می‌شود '
+                'و اگر قیمت به «قیمت لیکوئید» برسد، کل مارجین از دست می‌رود. اهرم پیشنهادی این ابزار عمداً پایین است و '
+                'حد ضرر خیلی زودتر از لیکوئید فعال می‌شود. اگر با تعهدی آشنا نیستی، اول تب «راهنما» را بخوان.</div>',
+                unsafe_allow_html=True)
+    if not res:
+        st.info("اول «شروع تحلیل» را بزن.")
+    elif not res["rows"]:
+        st.info("داده‌ای دریافت نشد.")
+    elif not usd:
+        need_usd_box("mar")
+    else:
+        rows = res["rows"]
+        cap_usd = capital / usd
+        allowed = ca.MARGIN_COINS | set(extra_margin.upper().split())
+        longs_all = sorted([r for r in rows if r["action"] == "BUY" and r["asset"] != "طلا"], key=lambda x: -x["conf"])
+        shorts_all = sorted([r for r in rows if r["short"]["action"] == "SHORT"], key=lambda x: -x["short"]["conf"])
+        longs = [r for r in longs_all if r["asset"] in allowed]
+        shorts = [r for r in shorts_all if r["asset"] in allowed]
+        out_l = [r["asset"] for r in longs_all if r["asset"] not in allowed]
+        out_s = [r["asset"] for r in shorts_all if r["asset"] not in allowed]
+        _ev = event_banner()
+        if _ev:
+            st.markdown(_ev, unsafe_allow_html=True)
+        st.caption("فقط ارزهای تعهدی تاییدشده (طبق خبرهای منتشرشده): " + "، ".join(sorted(allowed)))
+        plans = []
+        for r in longs:
+            pl = ca.margin_plan(cap_usd, risk_pct, r["entry"], r["stop"], "long", lev_cap, max_share / 100)
+            if pl:
+                plans.append((r, "long", r, pl))
+        for r in shorts:
+            sg = r["short"]
+            pl = ca.margin_plan(cap_usd, risk_pct, sg["entry"], sg["stop"], "short", lev_cap, max_share / 100)
+            if pl:
+                plans.append((r, "short", sg, pl))
+        tot = sum(p[3]["loss"] for p in plans)
+        sc = min(1.0, cap_usd * risk_total / 100 / tot) if tot else 1.0
+        for _, _, _, pl in plans:
+            for k in ("notional", "margin", "qty", "loss"):
+                pl[k] *= sc
+        st.markdown(
+            f'<div class="tiles"><div class="tile buy"><b>{fa(len(longs))}</b><small>📈 لانگ</small></div>'
+            f'<div class="tile sell"><b>{fa(len(shorts))}</b><small>📉 شورت</small></div></div>', unsafe_allow_html=True)
+        if not plans:
+            st.markdown('<div class="note">🕒 الان هیچ سیگنال تعهدی مطمئنی نیست. شورت از لانگ هم سخت‌گیرانه‌تر است '
+                        '(روند نزولی، بک‌تست مخصوص شورت، تایید TradingView و نبودن ترس شدید).</div>', unsafe_allow_html=True)
+        for r, side, sg, pl in plans:
+            st.markdown(margin_card(r, side, sg, pl, usd, cap_usd), unsafe_allow_html=True)
+            if st.button(f"✅ پوزیشن را باز کردم؛ ثبت در «معاملات من» ({r['asset']} {'لانگ' if side == 'long' else 'شورت'})",
+                         key=f"m_{side}_{r['asset']}", use_container_width=True):
+                add_trade(dict(a=r["asset"], sd=side, e=sg["entry"], s=sg["stop"], t=sg["target"], q=pl["qty"],
+                               lv=pl["lev"], lq=pl["liq"]))
+        if plans:
+            st.caption("قیمت لیکوئید و مارجین تقریبی‌اند؛ عدد دقیق (به‌همراه هزینه‌ی نگهداری پوزیشن) را در صرافی خودت ببین. "
+                       "حد ضرر را همان لحظه ثبت کن و پوزیشن را بی‌حد ضرر رها نکن.")
+        if out_l or out_s:
+            with st.expander(f"🚫 سیگنال‌های خارج از ارزهای تعهدی تاییدشده ({fa(len(out_l) + len(out_s))})"):
+                st.caption("این ارزها سیگنال دارند ولی در فهرست تعهدی تاییدشده نیستند؛ شاید در صرافی تعهدی نداشته باشند. اگر داشتند، در تنظیمات پیشرفته اضافه‌شان کن.")
+                st.markdown("".join(f'<div class="rowl"><b>{esc(x)}</b><span>لانگ</span></div>' for x in out_l) +
+                            "".join(f'<div class="rowl"><b>{esc(x)}</b><span>شورت</span></div>' for x in out_s), unsafe_allow_html=True)
+
+with t_tr:
+    trades = st.session_state["trades"]
+    if trades and not usd:
+        usd, usd_src = get_usd()
+        st.session_state["usd"] = (usd, usd_src)
+    if not trades:
+        st.markdown('<div class="tip">📒 هنوز معامله‌ای ثبت نکردی. بعد از اینکه یک سیگنال را در صرافی خریدی (یا پوزیشن تعهدی باز کردی)، '
+                    'دکمه‌ی «ثبت در معاملات من» را بزن. اینجا با حد ضرر و هدف خودش پیگیری می‌شود، حتی اگر تحلیل بعدی دیگر آن ارز را '
+                    'پیشنهاد نکند.</div>', unsafe_allow_html=True)
+    else:
+        if st.button("🔄 به‌روزرسانی قیمت‌ها", key="refresh_px", use_container_width=True):
+            px = st.session_state.setdefault("px", {})
+            with st.spinner("در حال گرفتن قیمت‌ها..."):
+                for t in trades:
+                    p = live_price(t["a"])
+                    if p:
+                        px[t["a"]] = p
+            st.session_state["px_at"] = time.strftime("%H:%M")
+        if st.session_state.get("px_at"):
+            st.caption(f"آخرین به‌روزرسانی قیمت: {fa(st.session_state['px_at'])}")
+        px = st.session_state.get("px", {})
+        by = {r["asset"]: r for r in (res["rows"] if res else [])}
+        for i, t in enumerate(list(trades)):
+            cur = px.get(t["a"]) or (by[t["a"]]["price"] if t["a"] in by else None)
+            sig = by[t["a"]]["action"] if t["a"] in by else None
+            st.markdown(trade_card(t, cur, usd, sig), unsafe_allow_html=True)
+            if st.button("🗑 معامله بسته شد؛ حذف از لیست", key=f"del_{i}_{t['a']}_{t.get('sd', 'spot')}",
+                         use_container_width=True):
+                trades.pop(i)
+                save_trades()
+                st.rerun()
+    with st.expander("💾 پشتیبان‌گیری و بازیابی"):
+        st.caption("معاملات در «لینک برنامه» روی همین گوشی ذخیره می‌شوند؛ پس همیشه از همان لینک (یا آیکن صفحه‌ی اصلی) وارد شو. "
+                   "برای اطمینان، گاهی فایل پشتیبان بگیر.")
+        st.download_button("⬇️ ذخیره‌ی معاملات در فایل", data=json.dumps(trades, ensure_ascii=False),
+                           file_name="my_trades.json", mime="application/json", use_container_width=True)
+        up = st.file_uploader("⬆️ بازیابی از فایل پشتیبان", type="json", key="trades_up")
+        if up is not None and st.button("بازیابی معاملات", key="restore_btn", use_container_width=True):
+            try:
+                data = json.loads(up.read().decode("utf-8"))
+                if isinstance(data, list):
+                    st.session_state["trades"] = [x for x in data if isinstance(x, dict) and "a" in x and "e" in x]
+                    save_trades()
+                    st.rerun()
+            except Exception:
+                st.error("فایل معتبر نبود.")
+
+with t_det:
     if not res or not res["rows"]:
         st.info("اول تحلیل را اجرا کن.")
     else:
         pick = st.selectbox("دارایی را انتخاب کن", [r["asset"] for r in res["rows"]])
         st.markdown(detail_card(next(x for x in res["rows"] if x["asset"] == pick)), unsafe_allow_html=True)
+
 
 GLOSSARY = [
     ("سیگنال", "نتیجه‌ی تحلیل برای یک دارایی: خرید، صبر یا فروش. سیگنال «پیشنهاد» است، نه تضمین سود."),
@@ -321,7 +879,8 @@ GLOSSARY = [
     ("اطمینان", "درصدی که می‌گوید چند فیلتر هم‌زمان سیگنال را تایید کرده‌اند (بک‌تست، هم‌جهتی روزانه و هفتگی، تایید TradingView). هرچه بالاتر، قابل‌اعتمادتر؛ ولی ۱۰۰٪ یعنی تضمین نیست."),
     ("حد ضرر (Stop Loss)", "قیمتی که اگر ارز به آنجا برسد، می‌فروشی تا ضررت بیشتر نشود. مهم‌ترین ابزار حفظ سرمایه."),
     ("هدف (Take Profit)", "قیمتی که اگر ارز به آنجا برسد، سودت را برداشت می‌کنی."),
-    ("مبلغ ورود", "پولی که پیشنهاد می‌شود وارد این ارز کنی؛ طوری حساب شده که اگر حد ضرر بخورد فقط درصد انتخابی‌ات از کل سرمایه را از دست بدهی."),
+    ("مبلغ ورود", "مبلغی (به تومان) که پیشنهاد می‌شود برای خرید این ارز خرج کنی. طوری حساب شده که اگر حد ضرر بخورد، فقط درصد انتخابی‌ات از کل سرمایه را از دست بدهی. این همان «پول خرید» است، نه کل سرمایه."),
+    ("تعداد واحد", "چند عدد از آن ارز را بخری. = مبلغ ورود ÷ قیمت هر واحد. این عدد را در فیلد «مقدار» سفارش صرافی وارد کن."),
     ("ریسک هر معامله", "حداکثر درصدی از کل سرمایه که حاضری در یک معامله از دست بدهی (پیش‌فرض ۱٪). مثال: سرمایه ۵۰ میلیون و ریسک ۱٪ یعنی حداکثر ضرر ۵۰۰ هزار تومان."),
     ("سقف هر معامله", "حداکثر سهمی از سرمایه که روی یک ارز می‌رود، حتی اگر حد ضرر خیلی نزدیک باشد؛ برای جلوگیری از تمرکز."),
     ("سقف ریسک کل", "مجموع ضرر احتمالی همه‌ی سیگنال‌ها اگر هم‌زمان حد ضرر بخورند. اگر بیشتر شود، مبلغ‌ها خودکار کم می‌شوند."),
@@ -351,6 +910,29 @@ GLOSSARY = [
     ("لغزش قیمت (Slippage)", "اختلاف قیمت پیش‌بینی‌شده با قیمت واقعی اجرا، به‌خصوص در بازار پرنوسان یا سفارش بازار."),
     ("کارمزد", "درصد کوچکی که صرافی از هر خرید و فروش برمی‌دارد. در حساب سود و زیان هم حساب کن."),
     ("پامپ و دامپ", "بالا رفتن و ریزش ناگهانی و مصنوعی قیمت؛ معمولاً در ارزهای کوچک. دلیل دیگری برای فاصله گرفتن از سیگنال‌های کانال‌های ناشناس."),
+    ("تعهدی (مارجین)", "معامله‌ی اهرمی: با وثیقه‌ی کوچک (مارجین) پوزیشن بزرگ‌تری باز می‌کنی. هم سود و هم زیان چند برابر می‌شود و امکان شورت هم دارد."),
+    ("اهرم (Leverage)", "ضریبی که حجم پوزیشن را نسبت به وثیقه بزرگ می‌کند. اهرم ۳× یعنی هر ۱٪ حرکت قیمت، ۳٪ سود یا زیان روی وثیقه."),
+    ("لانگ (Long)", "خرید به امید بالا رفتن قیمت، در تعهدی."),
+    ("شورت (Short)", "فروش (قرضی) به امید پایین آمدن قیمت؛ اگر قیمت بالا برود ضرر می‌کنی و در تئوری ضرر محدود نیست، پس حد ضرر حتماً لازم است."),
+    ("مارجین (وثیقه)", "پولی که برای باز کردن پوزیشن تعهدی بلوکه می‌شود."),
+    ("قیمت لیکوئید", "قیمتی که اگر بهش برسی، صرافی پوزیشن را اجباری می‌بندد و مارجین از دست می‌رود. حد ضرر باید خیلی زودتر از آن فعال شود."),
+    ("هزینه‌ی نگهداری پوزیشن (Funding)", "هزینه‌ی دوره‌ای نگه‌داشتن پوزیشن اهرمی در صرافی. شرایطش را در صرافی خودت بخوان."),
+    ("Short squeeze", "بالا رفتن ناگهانی قیمت که شورت‌ها را مجبور به بستن می‌کند و شتاب بالا رفتن را بیشتر می‌کند؛ خطر اصلی شورت."),
+    ("کندل بسته‌شده", "کندلی که زمانش تمام شده است. ابزار فقط روی این کندل‌ها تصمیم می‌گیرد تا سیگنال وسط روز عوض نشود."),
+    ("TVL", "ارزش دارایی‌های قفل‌شده در یک پروتکل دیفای؛ نشانه‌ی استفاده‌ی واقعی از پروژه."),
+    ("FDV", "ارزش بازار با فرض در گردش بودن همه‌ی توکن‌ها. اگر خیلی بیشتر از ارزش بازار فعلی باشد، یعنی توکن‌های زیادی هنوز آزاد نشده‌اند."),
+    ("رقیق‌شدن", "افزایش عرضه‌ی در گردش با آزادسازی توکن‌ها که معمولاً فشار فروش می‌آورد."),
+    ("ارزش بازار به TVL", "اگر زیر ۱ باشد یعنی ارزش بازار از دارایی قفل‌شده کمتر است (ارزان‌تر)، اگر خیلی بالا باشد یعنی گران نسبت به استفاده."),
+    ("کامیت (Commit)", "هر بار که توسعه‌دهنده‌ها کد پروژه را به‌روز می‌کنند؛ تعداد آن نشانه‌ی فعال بودن توسعه است."),
+    ("کارمزد رفت‌وبرگشت", "مجموع کارمزد باز کردن و بستن یک معامله. در معامله‌ی کوتاه‌مدت سهم بزرگی از سود را می‌خورد؛ ابزار پیش‌فرض ۰٫۵٪ فرض می‌کند و می‌توانی عدد واقعی صرافی‌ات را بدهی."),
+    ("اسکالپ و معامله‌ی ساعتی", "معامله‌ی خیلی کوتاه (دقیقه تا چند ساعت). کارمزد و نوسان تصادفی در آن اثر بزرگی دارند و بیشتر معامله‌گران خرد در آن ضرر می‌کنند."),
+    ("قانون ضرر روزانه", "تعیین سقف ضرر در یک روز (مثلاً ۳٪ سرمایه) و متوقف کردن معامله بعد از رسیدن به آن، برای جلوگیری از جبران عصبی."),
+    ("FOMC", "کمیته‌ی بازار باز فدرال رزرو آمریکا که نرخ بهره را تعیین می‌کند. روز اعلام تصمیم، بازارها نوسان شدید دارند."),
+    ("NFP و CPI", "گزارش اشتغال (NFP) و شاخص قیمت مصرف‌کننده یا تورم (CPI)؛ دو گزارش مهم آمریکا که معمولاً نوسان ناگهانی ایجاد می‌کنند."),
+    ("آنچین (On-chain)", "داده‌ی ثبت‌شده روی خود بلاک‌چین، مثل جابه‌جایی کوین‌ها به صرافی‌ها."),
+    ("نتفلو صرافی‌ها (Netflow)", "ورودی منهای خروجی کوین‌ها به صرافی‌ها. مثبت = ورود بیشتر (فشار فروش)، منفی = خروج بیشتر (انباشت)."),
+    ("نرخ فاندینگ (Funding)", "پرداخت دوره‌ای بین لانگ‌ها و شورت‌ها در قراردادهای دائمی. خیلی مثبت یعنی لانگ‌ها شلوغ‌اند."),
+    ("ریسک رویداد", "خطر نوسان ناگهانی اطراف رویدادهای اقتصادی مهم؛ ابزار در این بازه سیگنال کوتاه‌مدت جدید نمی‌دهد."),
     ("حباب / اختلاف قیمت", "فرق قیمت تومانی یک ارز در صرافی ایرانی با قیمت دلاری ضرب در نرخ دلار. گاهی چند درصد است."),
 ]
 
@@ -382,7 +964,7 @@ def guide():
 
     with st.expander("🚦 «خرید»، «صبر» و «فروش» یعنی چه؟"):
         st.markdown("""
-**🟢 خرید:** همه‌ی این‌ها هم‌زمان برقرارند: امتیاز بالا، بک‌تست همان ارز قابل اعتماد، روزانه و هفتگی هم‌جهت،
+**🟢 خرید:** همه‌ی این‌ها هم‌زمان برقرارند: **ارز در روند صعودی است و در حال ریزش نیست**، امتیاز بالا، بک‌تست همان ارز قابل اعتماد، روزانه و هفتگی هم‌جهت،
 تایید TradingView و نبودن طمع شدید در بازار. فقط اینجا کارت حد ضرر و مبلغ ورود نشان داده می‌شود.
 
 **⚪ صبر:** یعنی «الان وقت ورود نیست»، نه «بفروش». سه دلیل رایج دارد:
@@ -393,8 +975,8 @@ def guide():
 
 اگر ارز را نداری: وارد نشو. اگر داری: با حد ضرر و هدف خودت نگهش دار.
 
-**🔴 فروش / خروج:** شرایط تکنیکال ضعیف است. اگر ارز را داری، به خروج یا کم کردن حجم فکر کن.
-این ابزار پیشنهاد «شورت» (سود از ریزش) نمی‌دهد.
+**🔴 فروش / خروج:** شرایط تکنیکال ضعیف است. **فقط برای کسی است که آن ارز را دارد** و به خروج یا کم کردن حجم فکر می‌کند.
+اگر ارز را نداری، این سیگنال کاری از تو نمی‌خواهد؛ نخرش. در اسپات از ریزش سود نمی‌بری؛ ریزش را فقط در تعهدی (شورت) می‌شود معامله کرد (تب «تعهدی»)، که ریسک بسیار بیشتری دارد.
 
 > بیشتر روزها نتیجه‌ی بیشتر ارزها «صبر» است و این کاملاً طبیعی است. صبر هم یک تصمیم معاملاتی درست است.
 """)
@@ -438,7 +1020,7 @@ def guide():
 1. وارد صرافی شو و بازار همان ارز را باز کن (مثلاً بازار تومانی، یا تتری).
 2. نوع سفارش را **محدود (Limit)** بگذار. قیمت: همان «قیمت ورود» کارت یا کمی پایین‌تر.
    سفارش «بازار» فوری است ولی ممکن است گران‌تر بخری.
-3. مقدار = «مبلغ ورود» ÷ قیمت. مثال: مبلغ ۱۵ میلیون تومان و قیمت هر واحد ۳۰۰ هزار تومان ⇒ ۵۰ واحد.
+3. مقدار = «تعداد واحد» کارت (که برنامه همان را نشان می‌دهد). یعنی «مبلغ ورود» ÷ قیمت. مثال: مبلغ ۱۵ میلیون تومان و قیمت هر واحد ۳۰۰ هزار تومان ⇒ ۵۰ واحد.
 4. بعد از اینکه سفارش خرید **پر شد**، فوراً **حد ضرر** بگذار: سفارش «حد ضرر محدود (Stop-Limit)»؛
    قیمت تریگر = «حد ضرر» کارت، و قیمت حد کمی پایین‌تر (مثلاً نیم درصد) تا حتماً اجرا شود.
 5. سفارش **فروش محدود** در قیمت «هدف» کارت بگذار.
@@ -455,6 +1037,10 @@ def guide():
     with st.expander("❓ سوال‌های پرتکرار"):
         st.markdown("""
 **چرا هیچ سیگنال خریدی نیست؟** چون ابزار سخت‌گیر است و فقط وقتی همه‌ی فیلترها تایید کنند «خرید» می‌دهد. روزهای بدون سیگنال طبیعی‌اند.
+
+**چرا ارز در حال ریزش را نمی‌خرد؟** چون در معامله‌ی اسپات فقط با بالا رفتن قیمت سود می‌کنی. ابزار خرید را فقط وقتی می‌دهد که قیمت بالای میانگین ۵۰ روزه باشد، روند صعودی باشد و در ۷ روز اخیر بیش از ۵٪ افت نکرده باشد.
+
+**سیگنال «فروش» به درد من نمی‌خورد؟** اگر آن ارز را نداری، نه. فقط برای کسی است که دارد و می‌خواهد خارج شود.
 
 **حد ضرر خورد؛ یعنی ابزار اشتباه کرد؟** نه. هیچ سیگنالی صددرصد نیست. حد ضرر برای همین است که اشتباه‌ها کوچک بمانند.
 
@@ -478,6 +1064,155 @@ def guide():
 - **این ابزار مشاور مالی نیست؛ تصمیم و مسئولیت نهایی با خودت است.**
 """)
 
+    with st.expander("📒 «معاملات من» چطور کار می‌کند؟"):
+        st.markdown("""
+سیگنال‌ها لحظه‌ای‌اند و ممکن است در تحلیل بعدی عوض شوند، ولی **معامله‌ای که خریدی باید با حد ضرر و هدف خودش پیگیری شود**.
+برای همین تب «معاملات من» را ساختیم:
+
+1. بعد از خرید در صرافی، زیر کارت دکمه‌ی **«خریدمش؛ ثبت در معاملات من»** را بزن.
+2. در تب «معاملات من» دکمه‌ی **«به‌روزرسانی قیمت‌ها»** را بزن تا قیمت لحظه‌ای گرفته شود.
+3. وضعیت هر معامله نشان داده می‌شود: **در جریان**، **به حد ضرر رسید**، **به هدف رسید** و برای تعهدی **نزدیک لیکوئید**.
+4. اگر تحلیل جدید برای ارزی که داری «فروش / خروج» داد، هشدار می‌گیری.
+5. وقتی معامله را در صرافی بستی، آن را از لیست حذف کن.
+
+**کجا ذخیره می‌شود؟** معاملات در «لینک برنامه» روی همین گوشی ذخیره می‌شود و روی هیچ سروری نیست. پس همیشه از همان لینک
+(یا آیکن صفحه‌ی اصلی) وارد شو و گاهی از «پشتیبان‌گیری» فایل بگیر. اگر حافظه‌ی مرورگر پاک شود یا لینک عوض شود، لیست از بین می‌رود.
+
+> این برنامه خودش سفارش ثبت **نمی‌کند**؛ فقط یادآوری و پیگیری است. ثبت سفارش و حد ضرر در صرافی با خودت است.
+""")
+
+    with st.expander("⚡ تعهدی (اهرمی) چیست و ابزار چه می‌کند؟"):
+        st.markdown("""
+**تعهدی (مارجین)** یعنی با یک وثیقه‌ی کوچک (مارجین) پوزیشن بزرگ‌تری باز می‌کنی. دو حالت دارد:
+- **لانگ:** خرید به امید بالا رفتن قیمت.
+- **شورت:** فروش به امید پایین آمدن قیمت. تنها راهی که در ریزش هم می‌شود سود کرد.
+
+**اهرم** سود و زیان را هم چند برابر می‌کند. اگر قیمت خلاف پیش‌بینی بروی و به **قیمت لیکوئید** برسد، صرافی پوزیشن را اجباری می‌بندد و **کل مارجین از دست می‌رود**.
+
+**ابزار چطور ایمنی را بالا می‌برد؟**
+- حجم پوزیشن طوری حساب می‌شود که اگر حد ضرر بخورد فقط «ریسک هر معامله» از کل سرمایه از دست برود (نه کل مارجین).
+- **اهرم عمداً پایین** است و هرگز بیشتر از سقف انتخابی تو (پیش‌فرض ۳×) نمی‌شود.
+- اهرم طوری انتخاب می‌شود که **قیمت لیکوئید حداقل ۲ برابر دورتر از حد ضرر** باشد.
+- **شورت از لانگ سخت‌گیرتر است:** روند نزولی مشخص، بک‌تست مخصوص شورت، هم‌جهتی روزانه و هفتگی، تایید TradingView،
+  نبودن ترس شدید در بازار (احتمال برگشت) و قوی نبودن فاندامنتال.
+
+**قوانین ایمنی:**
+1. هرگز بدون حد ضرر.
+2. ریسک هر معامله را ۱٪ یا کمتر نگه دار.
+3. پوزیشن تعهدی را چند روز بی‌نظارت رها نکن؛ هزینه‌ی نگهداری دارد و شورت ممکن است ناگهان بالا برود (Short squeeze).
+4. قیمت لیکوئید و مارجین در ابزار **تقریبی** است؛ عدد دقیق را در صرافی خودت ببین.
+5. اگر تعهدی را نمی‌شناسی، اول با مبلغ خیلی کوچک تمرین کن.
+
+**صادقانه:** سیگنال شورت روی داده‌ی کمتری آزموده می‌شود و کاملاً قابل‌اعتماد نیست. تعهدی ریسک واقعی از دست دادن کل مارجین دارد.
+""")
+
+    with st.expander("📊 فاندامنتال چطور سنجیده می‌شود؟"):
+        st.markdown("""
+فاندامنتال ۳۰٪ از امتیاز نهایی را می‌سازد و از چند معیار جمع می‌شود (هر معیاری که برای آن ارز داده دارد):
+
+- **نقدشوندگی:** حجم معاملات روزانه نسبت به ارزش بازار.
+- **رقیق‌شدن:** چه درصدی از کل توکن‌ها در گردش است (FDV). هرچه کمتر، خطر فشار فروش از آزادسازی توکن‌ها بیشتر.
+- **اندازه و رتبه:** پروژه‌های خیلی کوچک پرریسک‌ترند.
+- **وضعیت بلندمدت:** تغییر ۲۰۰ روزه، فاصله از اوج تاریخی و داغ‌بودن بیش‌ازحد رشد ماه اخیر.
+- **TVL (برای پروژه‌های دیفای):** دارایی قفل‌شده در پروتکل و نسبت ارزش بازار به آن.
+- **فعالیت توسعه‌دهنده:** تعداد کامیت‌های چهار هفته‌ی اخیر (فقط برای کاندیدها، به‌خاطر محدودیت سرعت).
+
+**اثر در تصمیم:** فاندامنتال ضعیف جلوی «خرید» را می‌گیرد و فاندامنتال قوی جلوی «شورت» را. در تب «جزئیات» دلیل هر عدد نوشته شده است.
+
+**محدودیت:** تیم، شراکت‌ها، ریسک حقوقی و جدول دقیق آزادسازی توکن‌ها را ابزار نمی‌بیند. همه‌ی ارزها هم TVL و داده‌ی توسعه ندارند.
+قبل از خرید، پروژه را خودت بخوان یا اسمش را از Claude بپرس تا بررسی کند.
+""")
+
+    with st.expander("🔁 چرا سیگنال یک ارز عوض می‌شود یا ناپدید می‌شود؟"):
+        st.markdown("""
+اگر ارزی را دیدی که «خرید» بود و بعد از چند ساعت دیگر نبود، با اینکه قیمتش تغییر نکرده، چند دلیل ممکن است داشته باشد:
+
+1. **کندل نیمه‌کاره:** قبلاً تحلیل روی کندل امروز (که هنوز تمام نشده) هم حساب می‌شد و در طول روز تغییر می‌کرد. **حالا فقط روی کندل‌های بسته‌شده** تصمیم گرفته می‌شود؛ پس سیگنال در طول روز ثابت می‌ماند.
+2. **تایید بیرونی:** نظر TradingView، شاخص ترس و طمع و اخبار لحظه‌ای‌اند و ممکن است عوض شوند.
+3. **فیلترهای سخت‌گیرانه:** روند صعودی، ریزش ۷ روزه و فاندامنتال ممکن است ارز را از «خرید» به «صبر» ببرند.
+4. **تعداد ارز:** اگر «تعداد ارز» کم باشد یا رتبه‌ها عوض شوند، ممکن است ارز اصلاً در لیست تحلیل نباشد.
+
+**راه‌حل:** اگر خریدی، همان لحظه در «معاملات من» ثبت کن تا مستقل از تحلیل‌های بعدی پیگیری شود. ارزهایی که قبلاً «خرید» بودند ولی الان نیستند، در لیست
+«سیگنال‌های خرید قبلی که الان نیستند» (تب اسپات) با دلیلشان دیده می‌شوند (فقط تا وقتی صفحه را نبسته‌ای).
+""")
+
+    with st.expander("⏱ معامله‌ی کوتاه‌مدت (ساعتی و روزانه)"):
+        st.markdown("""
+**تب «کوتاه‌مدت» چه می‌کند؟** همان منطق را روی کندل‌های **۱ ساعته** یا **۴ ساعته** اجرا می‌کند، با حد ضرر و هدف نزدیک‌تر
+(۱٫۵ و ۲٫۵ برابر نوسان) و بک‌تست روی افق چند ساعت تا یک روز.
+
+**چرا سخت‌تر است؟**
+- **کارمزد:** هر معامله دو بار (باز و بسته) کارمزد دارد. در معاملات کوتاه، کارمزد سهم بزرگی از سود احتمالی است.
+  برای همین ابزار فقط وقتی سیگنال می‌دهد که هدف حداقل ۴ برابر کارمزد رفت‌وبرگشت باشد و بک‌تست **بعد از کارمزد** هم جواب داده باشد.
+- **نوسان تصادفی:** در بازه‌ی کوتاه، قیمت بیشتر شبیه نویز است تا روند؛ سیگنال‌ها کم‌اعتمادترند.
+- **داده‌ی کم برای بک‌تست:** ۱۰۰۰ کندل ساعتی فقط حدود ۴۰ روز است؛ پس تعداد سیگنال‌های آزمون‌شده کمتر و اطمینان کمتر است.
+- **فشار روانی:** معامله‌ی زیاد، ضرر انتقامی و بی‌توجهی به حد ضرر، دلیل اصلی ضرر آدم‌هاست.
+
+**قوانین پیشنهادی:**
+1. کارمزد واقعی صرافی‌ات را در «تنظیمات پیشرفته» وارد کن.
+2. حداکثر ۳ معامله در روز؛ اگر ۳٪ سرمایه ضرر کردی، همان روز تمام.
+3. حد ضرر را همان لحظه ثبت کن و عقب نبر.
+4. سیگنال ساعتی را بعد از چند ساعت کهنه حساب کن و دوباره تحلیل بزن.
+5. تعهدی نوبیتکس: طبق اطلاعات منتشرشده، موقعیت تا پایان همان روز معتبر است و بعدش خودکار تمدید می‌شود (با کارمزد تمدید و سهم استخر از سود)؛
+   پس معامله‌ی روزانه را قبل از ساعت ۲۴ ببند. اگر قصد نگه‌داشتن چندروزه داری، هزینه‌ی تمدید را حساب کن.
+6. اگر سیگنالی نبود، معامله نکن. «هیچ سیگنالی نیست» جواب درستی است.
+""")
+
+    with st.expander("🔔 اعلان (نوتیف) برای وقت ورود"):
+        st.markdown("""
+برنامه‌ی Streamlit وقتی بسته است اجرا نمی‌شود، پس خودش نمی‌تواند اعلان بدهد. راه‌حل: یک **اسکنر خودکار** روی GitHub Actions
+(رایگان) که **هر ساعت** ارزها را بررسی می‌کند و **فقط وقتی سیگنال تازه** بود پیام می‌فرستد. فایل‌هایش: `scan.py`،
+`requirements-scan.txt` و `.github/workflows/scan.yml`.
+
+**راه‌اندازی (یک‌بار):**
+1. **ساخت ربات:** در تلگرام یا «بله» به @BotFather پیام بده، ربات بساز و **توکن** را بگیر. به ربات خودت یک پیام بده.
+   شناسه‌ی چت (chat id) را از ربات‌های مثل @userinfobot بگیر. (بله بدون VPN کار می‌کند؛ تلگرام معمولاً نیاز به VPN دارد.)
+   جایگزین: اپ **ntfy** و یک نام موضوع دلخواه.
+2. در GitHub مخزن: **Settings ← Secrets and variables ← Actions ← New repository secret** و این‌ها را بساز:
+   `TELEGRAM_TOKEN` و `TELEGRAM_CHAT_ID` (یا `BALE_TOKEN` و `BALE_CHAT_ID` یا `NTFY_TOPIC`)،
+   `CAPITAL_TOMAN` (سرمایه)، `USD_RATE` (نرخ تتر امروز) و در صورت تمایل `RISK_PCT`، `FEE_PCT`، `MAX_LEV`، `MODE` (`spot` یا `margin`).
+3. سه فایل بالا را در مخزن آپلود کن (فایل workflow را با **Add file ← Create new file** و نام `.github/workflows/scan.yml` بساز).
+4. تب **Actions** را باز کن، فعالش کن و یک بار **Run workflow** را بزن. اگر پیام «اسکنر فعال شد» نیامد، لاگ را ببین.
+
+**نکته‌ها:** نرخ تتر را گاهی در `USD_RATE` به‌روز کن. سیگنال یک ارز تا ۶ ساعت تکرار نمی‌شود. اگر داده‌ای نگیرد، یک پیام خطا می‌فرستد.
+اعلان هم مثل برنامه توصیه‌ی مالی نیست؛ فقط یادآوری است.
+""")
+
+    with st.expander("📅 رویدادهای مهم، فدرال رزرو و اخبار"):
+        st.markdown("""
+**چرا مهم است؟** اعلام نرخ بهره‌ی فدرال رزرو (FOMC) و گزارش‌هایی مثل اشتغال و تورم باعث نوسان شدید و ناگهانی می‌شود؛
+در معامله‌ی ساعتی و تعهدی این نوسان می‌تواند حد ضرر را رد کند یا به لیکوئید برسد.
+
+**ابزار چه می‌کند؟**
+- تاریخ تصمیم‌های FOMC (طبق تقویم رسمی فدرال رزرو؛ ۲۰۲۷ موقت است) و گزارش اشتغال (تقریبی) را می‌داند و بالای صفحه هشدار می‌دهد (به وقت تهران).
+- از ۳ ساعت قبل تا ۱٫۵ ساعت بعد از این رویدادها **سیگنال کوتاه‌مدت و تعهدی جدید نمی‌دهد.**
+- اخبار را از چند منبع می‌خواند (Cointelegraph، CoinDesk، Decrypt، CryptoSlate، Bitcoin Magazine و اطلاعیه‌های رسمی فدرال رزرو)،
+  خبرهای تازه‌تر وزن بیشتری دارند و تیترهای هر ارز در «جزئیات» دیده می‌شود. «فضای کلان» از تیترهای مربوط به نرخ بهره، تورم و تعرفه حساب می‌شود.
+
+**محدودیت:** تحلیل خبر بر پایه‌ی کلمات کلیدی است و معنی و اهمیت واقعی خبر را نمی‌فهمد. تاریخ گزارش تورم (CPI) هنوز اضافه نشده؛ خودت قبل از معامله
+تقویم اقتصادی را ببین. خبر ناگهانی (هک، قانون جدید) را هیچ ابزاری از قبل نمی‌داند.
+""")
+
+    with st.expander("🔗 آنچین، فاندینگ و CryptoQuant"):
+        st.markdown("""
+**آنچین (On-chain)** یعنی داده‌ی خود بلاک‌چین، مثل اینکه کوین‌ها دارند وارد صرافی‌ها می‌شوند (احتمال فروش) یا از آن‌ها خارج می‌شوند (انباشت).
+
+- **CryptoQuant:** اگر در «تنظیمات پیشرفته» کلید API خودت را بدهی، ابزار **نتفلو صرافی‌ها** را برای **BTC و ETH** می‌خواند.
+  ورود زیاد به صرافی‌ها خرید را و خروج زیاد از آن‌ها شورت را متوقف می‌کند. نیاز به حساب CryptoQuant دارد و پوشش پلن رایگان محدود است؛ اگر داده نیامد، ابزار بی‌صدا ادامه می‌دهد.
+  برای بقیه‌ی ارزها داده‌ی آنچین استفاده نمی‌شود.
+- **فاندینگ (OKX):** در تب کوتاه‌مدت، نرخ فاندینگ قراردادهای دائمی را هم می‌خواند. فاندینگ خیلی بالا یعنی لانگ‌ها شلوغ‌اند و خرید متوقف می‌شود؛
+  خیلی منفی یعنی شورت‌ها شلوغ‌اند و شورت متوقف می‌شود.
+""")
+
+    with st.expander("⚡ ارزهای تعهدی نوبیتکس"):
+        st.markdown("""
+همه‌ی ارزها در تعهدی نوبیتکس فعال نیستند؛ نوبیتکس بر اساس حجم معامله و ریسک تعیین می‌کند. در تب «تعهدی» فقط ارزهایی نشان داده می‌شوند که
+طبق خبرهای منتشرشده فعالند: **BTC، ETH، XRP، DOGE، ADA، SOL، SHIB، CHZ، ZEC، XAUT** (تا ضریب ۱۰) و **API3، MAGIC، RNDR، DYDX، LDO** (ضریب ۵).
+
+این فهرست ممکن است عوض شده باشد. اگر ارز دیگری را در صرافی‌ات برای تعهدی دیدی، در «تنظیمات پیشرفته ← ارزهای تعهدی دیگر» اضافه کن.
+ارزی که در لیست نیست، سیگنال تعهدی نمی‌گیرد (ولی در اسپات تحلیل می‌شود). **XAUT** توکن طلاست و راهی برای معامله‌ی طلا در تعهدی است.
+""")
+
     st.markdown("#### 📚 فرهنگ اصطلاحات")
     q = st.text_input("جستجو در اصطلاحات", placeholder="مثلاً RSI، حد ضرر، صبر...", key="gloss_q").strip().lower()
     items = [(t, d) for t, d in GLOSSARY if not q or q in t.lower() or q in d.lower()]
@@ -488,5 +1223,5 @@ def guide():
         st.caption("چیزی پیدا نشد.")
 
 
-with tab3:
+with t_guide:
     guide()
