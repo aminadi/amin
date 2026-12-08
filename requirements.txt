@@ -1,8 +1,0 @@
-streamlit
-ccxt
-pandas
-numpy
-requests
-yfinance
-feedparser
-tradingview-ta
