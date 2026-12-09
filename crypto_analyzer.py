@@ -807,6 +807,48 @@ def decide_intraday(a, tv=None, fg=None, fee=FEE_RT, ctx=None):
     return out
 
 
+def _mdd(eq):
+    peak = np.maximum.accumulate(eq)
+    return float((eq / peak - 1).min())
+
+
+def strategy_backtest(df, fee=FEE_RT / 2, warm=200):
+    """آزمون چند استراتژی کلاسیک روند و مومنتوم روی کندل‌های روزانه (فقط خرید، سیگنال امروز با قیمت فردا اجرا می‌شود)."""
+    if df is None or len(df) < warm + 150:
+        return []
+    c = df.close.astype(float).reset_index(drop=True)
+    ret = c.pct_change().fillna(0)
+    ema50, ema200, sma200 = ema(c, 50), ema(c, 200), c.rolling(200).mean()
+    carr = c.values
+    hi55 = c.shift(1).rolling(55).max().values
+    lo20 = c.shift(1).rolling(20).min().values
+    pos, cur = [], 0.0
+    for i in range(len(c)):
+        if cur == 0 and carr[i] > hi55[i]:
+            cur = 1.0
+        elif cur == 1 and carr[i] < lo20[i]:
+            cur = 0.0
+        pos.append(cur)
+    sigs = {
+        "خرید و نگهداری": pd.Series(1.0, index=c.index),
+        "بالای میانگین ۲۰۰ روزه": (c > sma200).astype(float),
+        "تقاطع EMA ۵۰/۲۰۰": (ema50 > ema200).astype(float),
+        "مومنتوم ۹۰ روزه مثبت": ((c / c.shift(90) - 1) > 0).astype(float),
+        "شکست دانچیان ۵۵/۲۰": pd.Series(pos, index=c.index),
+    }
+    out = []
+    for name, sg in sigs.items():
+        p = sg.shift(1).fillna(0.0)
+        turn = p.diff().abs().fillna(p.abs())
+        r = (p * ret - turn * fee).iloc[warm:]
+        eq = (1 + r).cumprod().values
+        pw = p.iloc[warm:]
+        entries = int(((pw.diff() > 0) & (pw == 1)).sum() + (1 if pw.iloc[0] == 1 else 0))
+        out.append(dict(name=name, total=float(eq[-1] - 1), mdd=_mdd(eq), trades=entries, exposure=float(pw.mean()),
+                        days=int(len(pw))))
+    return out
+
+
 def main():
     args = sys.argv[1:]
     manual = None
