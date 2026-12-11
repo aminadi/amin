@@ -350,6 +350,74 @@ def strat_table(results, title):
         for r in results)
     return f'<div class="card"><b>{esc(title)}</b>{rows}</div>'
 
+def dir_label(t):
+    return ("🟢 صعودی قوی" if t >= 30 else "🟢 کمی صعودی" if t >= 10 else "⚪ رنج" if t > -10
+            else "🔴 کمی نزولی" if t > -30 else "🔴 نزولی قوی")
+
+
+def map_row(asset, tech, long_txt, short_txt, trig=""):
+    return (f'<div class="rowl"><b>{esc(asset)}</b><span>{dir_label(tech)}</span><span>امتیاز {ltr(fa(round(tech)))}</span>'
+            f'<small>📈 لانگ: {esc(long_txt)} · 📉 شورت: {esc(short_txt)}</small>' + (f'<small>{trig}</small>' if trig else "") + '</div>')
+
+
+def soft_note(warns):
+    w = "؛ ".join(esc(x) for x in warns) if warns else "بعضی تاییدهای ثانویه"
+    return (f'<div class="note">💡 <b>فرصت احتمالی (تایید ناقص):</b> {w}. حجم نصف شده؛ '
+            f'فقط اگر خودت قبول داری و با حد ضرر وارد شو.</div>')
+
+
+def make_strategy_plans(rows, cap_usd, risk_pct, max_share, bucket_usd, maxpos, position, top=4):
+    """برای هر استراتژی سوینگ، ارزها با قیمت ورود، حد ضرر، هدف/خروج و مبلغ (به دلار)."""
+    plans = {"trend": [], "breakout": [], "pullback": [], "momentum": []}
+
+    def add(key, r, kind, entry, stop, target, exit_lv, rank):
+        if entry <= 0 or stop <= 0 or stop >= entry:
+            return
+        q, v, l = position(cap_usd, risk_pct, entry, stop, max_share)
+        cap = bucket_usd / max(maxpos, 1)
+        if v > cap > 0:
+            k = cap / v
+            q, v, l = q * k, v * k, l * k
+        plans[key].append(dict(asset=r["asset"], kind=kind, entry=entry, stop=stop, target=target, exit_lv=exit_lv,
+                               qty=q, value=v, loss=l, rank=rank))
+
+    for r in rows:
+        lv = r.get("lv") or {}
+        atr_ = r.get("atr") or 0
+        if not lv or not atr_ or r["asset"] == "طلا":
+            continue
+        p = r["price"]
+        above200 = p > lv["ema200"]
+        rsi_ = r["info"]["rsi"]
+        if r["info"].get("uptrend") and r.get("fscore", 0) > -25:
+            add("trend", r, "خرید الان", p, p - 2.5 * atr_, p + 4 * atr_, lv["ema50"], r["dscore"] + r["wscore"])
+        if above200 and lv["ema50"] > lv["ema200"] and p >= lv["hi55"] * 0.97:
+            entry = max(p, lv["hi55"] * 1.001)
+            kind = "سفارش شرطی: بخر اگر قیمت از قله‌ی ۵۵ روزه گذشت" if p < lv["hi55"] else "شکست انجام شده؛ خرید الان"
+            add("breakout", r, kind, entry, entry - 2 * atr_, entry + 4 * atr_, lv["lo20"], -abs(lv["hi55"] / p - 1))
+        if above200 and lv["ema50"] > lv["ema200"] and rsi_ < 55:
+            entry = lv["ema20"] if p > lv["ema20"] * 1.01 else p
+            kind = "سفارش خرید محدود روی EMA ۲۰" if entry < p else "خرید الان (اصلاح انجام شده)"
+            stop = min(lv["lo10"], entry - 1.5 * atr_)
+            add("pullback", r, kind, entry, stop, max(lv["hi20"], entry + 2.5 * atr_), stop, -rsi_)
+        if above200 and lv.get("ret90") is not None and lv["ret90"] > 0:
+            add("momentum", r, "خرید الان؛ بازبینی ماهانه", p, p - 3 * atr_, None, lv["ema200"], lv["ret90"])
+    return {k: sorted(v, key=lambda x: -x["rank"])[:top] for k, v in plans.items()}
+
+
+def plan_html(items, usd, key):
+    exit_txt = {"trend": "خروج: اگر زیر EMA ۵۰ بسته شد", "breakout": "خروج: اگر زیر کف ۲۰ روزه بسته شد",
+                "pullback": "خروج: همان حد ضرر", "momentum": "خروج: اگر زیر EMA ۲۰۰ رفت یا بازده ۹۰ روزه منفی شد"}[key]
+    rows = []
+    for it in items:
+        tg = f'<span class="pos">هدف {num(it["target"] * usd)}</span>' if it["target"] else '<span>هدف ثابت ندارد</span>'
+        rows.append(
+            f'<div class="rowl"><b>{esc(it["asset"])}</b><span>{esc(it["kind"])}</span>'
+            f'<span>قیمت ورود {num(it["entry"] * usd)}</span><span class="neg">حد ضرر {num(it["stop"] * usd)}</span>{tg}'
+            f'<span>مبلغ {num(it["value"] * usd)} تومان</span>'
+            f'<small>{qnum(it["qty"])} واحد · حداکثر زیان {num(it["loss"] * usd)} تومان · {exit_txt} ({num(it["exit_lv"] * usd)})</small></div>')
+    return '<div class="card">' + "".join(rows) + "</div>"
+
 # ==== HTML BUILDERS END ====
 
 
@@ -450,7 +518,8 @@ def run_analysis(n, custom, use_tv, use_news, gold_on, deep, bar, cq_key=""):
                     entry=d["entry"], stop=d["stop"], target=d["target"], win=a["bt"]["win"], n=a["bt"]["n"],
                     reliable=a["bt"]["reliable"], tv=tv, dscore=a["d"], wscore=a["w"], info=a["info"], news=nh,
                     fscore=fs, fnotes=fn, fcov=cov, short=sh,
-                    news_items=ni or [], onz=(cx or {}).get("onchain_z"))
+                    news_items=ni or [], onz=(cx or {}).get("onchain_z"),
+                    atr=a["atr"], lv=a.get("lv", {}), soft=ca.relaxed_daily(a, fs, ns, tv, fg_val, cx))
 
     for i, c in enumerate(coins):
         sym = c["symbol"].upper()
@@ -506,7 +575,8 @@ def run_short(coins, tf, use_tv, fee, bar, cq_key=""):
         if a:
             tv = ca.tv_reco(sym, tf=tf) if use_tv else None
             cx = dict(event=blk, funding=ca.funding_rate(sym), onchain_z=onc.get(sym))
-            rows.append(dict(asset=sym, a=a, tv=tv, sig=ca.decide_intraday(a, tv, fg_val, fee, cx)))
+            rows.append(dict(asset=sym, a=a, tv=tv, sig=ca.decide_intraday(a, tv, fg_val, fee, cx),
+                             soft=ca.relaxed_intraday(a, tv, fg_val, fee, cx)))
         time.sleep(ex.rateLimit / 1000 if ex else 0.3)
     bar.progress(1.0, text="تمام شد ✅")
     return dict(rows=rows, tf=tf, at=time.strftime("%H:%M  %Y-%m-%d"), fee=fee)
@@ -619,7 +689,7 @@ if go:
             seen.setdefault(_r["asset"], {"t": st.session_state["res"]["at"]})
     bar.empty()
 
-t_spot, t_strat, t_st, t_mar, t_tr, t_det, t_guide = st.tabs(["📊 اسپات", "🧭 استراتژی", "⏱ کوتاه‌مدت", "⚡ تعهدی", "📒 معاملات من", "🔎 جزئیات", "📖 راهنما"])
+t_spot, t_strat, t_st, t_mar, t_tr, t_det, t_guide = st.tabs(["📊 اسپات", "🧭 استراتژی", "⏱ کوتاه‌مدت (اسپات)", "⚡ تعهدی", "📒 معاملات من", "🔎 جزئیات", "📖 راهنما"])
 res = st.session_state.get("res")
 usd, usd_src = st.session_state.get("usd", (None, ""))
 
@@ -845,25 +915,41 @@ with t_strat:
         steps.append('<div class="step"><i>۴</i><span><b>کوتاه‌مدت و تعهدی:</b> با این پروفایل پیشنهاد نمی‌شود؛ تا تجربه و آمار معاملات خودت جمع نشده، سراغش نرو.</span></div>')
     st.markdown('<div class="card">' + "".join(steps) + "</div>", unsafe_allow_html=True)
 
-    if res and usd and plan["swing"]:
-        cap_usd_ = capital / usd
-        buys_ = sorted([r for r in res["rows"] if r["action"] == "BUY"], key=lambda x: -x["conf"])[:3]
-        st.markdown("##### سیگنال‌های خرید امروز برای بخش سوینگ")
-        if not buys_:
-            st.markdown('<div class="tip">الان سیگنال خرید مطمئنی نیست؛ پول سوینگ در نقد می‌ماند.</div>', unsafe_allow_html=True)
-        maxpos_ = max(1, int(risk_total // risk_pct))
-        rows_html = []
-        for r in buys_:
-            q_, v_, l_ = ca.position(cap_usd_, risk_pct, r["entry"], r["stop"], max_share / 100)
-            a_ = min(v_ * usd, amt["swing"] / maxpos_)
-            loss_ = l_ * usd * (a_ / (v_ * usd)) if v_ > 0 else 0
-            rows_html.append(f'<div class="rowl"><b>{esc(r["asset"])}</b><span>خرید {num(a_)} تومان</span>'
-                             f'<span class="neg">حد ضرر {num(r["stop"] * usd)}</span><span class="pos">هدف {num(r["target"] * usd)}</span>'
-                             f'<small>حداکثر زیان تقریبی: {num(loss_)} تومان</small></div>')
-        if rows_html:
-            st.markdown('<div class="card">' + "".join(rows_html) + "</div>", unsafe_allow_html=True)
+    if res and usd and (plan["core"] or plan["swing"]):
+        st.markdown("#### ۳) برنامه‌ی معامله: کدام ارز، در چه قیمتی، با چه مبلغی")
+        if plan["core"]:
+            dca_rows = []
+            for sym_, sh_ in (("BTC", btc_share), ("ETH", 1 - btc_share)):
+                rr_ = next((x for x in res["rows"] if x["asset"] == sym_), None)
+                if rr_:
+                    aw_ = amt["core"] / n_dca * sh_
+                    dca_rows.append(f'<div class="rowl"><b>{sym_}</b><span>هر هفته {num(aw_)} تومان</span>'
+                                    f'<span>≈ {qnum(aw_ / usd / rr_["price"])} واحد</span>'
+                                    f'<small>قیمت فعلی: {num(rr_["price"] * usd)} تومان · {fa(n_dca)} هفته</small></div>')
+            if dca_rows:
+                st.markdown('<div class="card"><b>🪙 هسته‌ی بلندمدت (DCA)</b>' + "".join(dca_rows) + "</div>", unsafe_allow_html=True)
+        if plan["swing"]:
+            cap_usd_ = capital / usd
+            maxpos_ = max(1, int(risk_total // risk_pct))
+            sp_ = make_strategy_plans(res["rows"], cap_usd_, risk_pct, max_share / 100, amt["swing"] / usd, maxpos_, ca.position)
+            names_ = {"روندیابی": "trend", "شکست قله": "breakout", "خرید اصلاح": "pullback", "مومنتوم": "momentum"}
+            desc_ = {"trend": "ارزهایی که الان در روند صعودی کامل‌اند (EMA ۲۰ > ۵۰ > ۲۰۰ و قیمت بالای EMA ۵۰).",
+                     "breakout": "ارزهایی که نزدیک یا بالای قله‌ی ۵۵ روزه‌اند؛ با شکست قله وارد می‌شوی.",
+                     "pullback": "ارزهای روند صعودی که به میانگین برگشته‌اند و RSI پایین است؛ خرید روی اصلاح.",
+                     "momentum": "قوی‌ترین ارزهای ۹۰ روز اخیر که بالای EMA ۲۰۰ هستند؛ ماهی یک بار بازبینی."}
+            pick_ = st.radio("استراتژی سوینگ", list(names_), horizontal=True, key="sg_pick")
+            k_ = names_[pick_]
+            st.caption(desc_[k_] + f" (حداکثر {fa(maxpos_)} معامله‌ی هم‌زمان؛ ریسک هر معامله {cap_money(capital * risk_pct / 100)} تومان؛ سقف بخش سوینگ {cap_money(amt['swing'])} تومان)")
+            if sp_[k_]:
+                st.markdown(plan_html(sp_[k_], usd, k_), unsafe_allow_html=True)
+                st.caption("«سفارش شرطی» یعنی هنوز نخر؛ سفارش را در صرافی روی همان قیمت بگذار. حد ضرر را بعد از خرید همان لحظه ثبت کن.")
+            else:
+                st.markdown('<div class="tip">الان هیچ ارزی شرایط این استراتژی را ندارد؛ پول این بخش در نقد می‌ماند. استراتژی دیگری را امتحان کن.</div>',
+                            unsafe_allow_html=True)
+    elif not res:
+        st.markdown('<div class="tip">برای دیدن ارزها و قیمت‌های هر استراتژی، اول «شروع تحلیل» را بزن.</div>', unsafe_allow_html=True)
 
-    st.markdown("#### ۳) آزمون استراتژی‌ها روی داده‌ی واقعی")
+    st.markdown("#### ۴) آزمون استراتژی‌ها روی داده‌ی واقعی")
     st.caption("بازده و بیشترین افت چند استراتژی کلاسیک روی کندل‌های روزانه‌ی BTC و ETH (حدود ۲٫۷ سال اخیر، با کارمزد). "
                "این فقط یک دوره‌ی کوتاه و یک رژیم بازار است؛ گذشته آینده را تضمین نمی‌کند.")
     if st.button("🧪 آزمون استراتژی‌ها (BTC و ETH)", key="sg_bt", use_container_width=True):
@@ -877,161 +963,242 @@ with t_strat:
         st.markdown('<div class="tip">«بیشترین افت» یعنی بدترین کاهش سرمایه از یک قله تا کف بعدی؛ برای زنده ماندن در بازار از بازده مهم‌تر است. '
                     'استراتژی‌ای که بازده بیشتر ولی افت بسیار عمیق دارد، روی کاغذ خوب و در عمل تحمل‌ناپذیر است.</div>', unsafe_allow_html=True)
 
-    st.markdown("#### ۴) کتابخانه‌ی استراتژی‌ها")
+    st.markdown("#### ۵) کتابخانه‌ی استراتژی‌ها")
     for title, body in STRAT_LIB:
         with st.expander(title):
             st.markdown(body)
 
 
-with t_st:
-    st.markdown('<div class="note">⏱ معامله‌ی ساعتی و روزانه سخت‌ترین نوع معامله است: کارمزد و نوسان‌های تصادفی سهم بزرگی از سود را می‌خورند '
-                'و بیشتر معامله‌گران خرد در آن ضرر می‌کنند. این بخش فقط سیگنال‌هایی می‌دهد که در گذشته <b>بعد از کارمزد</b> هم جواب '
-                'داده‌اند؛ پس بیشتر وقت‌ها «هیچ سیگنالی نیست» و این طبیعی است. قبل از شروع، تب «راهنما ← معامله‌ی کوتاه‌مدت» را بخوان.</div>',
-                unsafe_allow_html=True)
-    _ev = event_banner()
-    if _ev:
-        st.markdown(_ev, unsafe_allow_html=True)
-    tfc = st.radio("بازه‌ی معامله", ["۱ ساعته (چند ساعت)", "۴ ساعته (حدود یک روز)"], horizontal=True, key="st_tf")
+def _allowed():
+    return ca.MARGIN_COINS | set(extra_margin.upper().split())
+
+
+def _scale_plans(plans, cap_usd):
+    tot = sum(p[3]["loss"] for p in plans)
+    sc = min(1.0, cap_usd * risk_total / 100 / tot) if tot else 1.0
+    for _, _, _, pl in plans:
+        for k in ("notional", "margin", "qty", "loss", "value"):
+            if k in pl:
+                pl[k] *= sc
+
+
+def _plan_for(margin_mode, cap_usd, risk, entry, stop, side):
+    if margin_mode:
+        return ca.margin_plan(cap_usd, risk, entry, stop, side, lev_cap, max_share / 100)
+    q, v, l = ca.position(cap_usd, risk, entry, stop, max_share / 100)
+    return dict(qty=q, value=v, loss=l)
+
+
+def short_ui(prefix, margin_mode):
+    """تحلیل ساعتی و ۴ ساعته. margin_mode=False: اسپات (فقط خرید)؛ True: تعهدی (لانگ و شورت)."""
+    tfc = st.radio("بازه‌ی معامله", ["۱ ساعته (چند ساعت)", "۴ ساعته (حدود یک روز)"], horizontal=True, key=f"{prefix}_tf")
     tfk = "1h" if tfc.startswith("۱") else "4h"
-    mode = st.radio("نوع معامله", ["اسپات (فقط خرید)", "تعهدی (لانگ و شورت)"], horizontal=True, key="st_mode")
-    n_st = st.slider("تعداد ارز", 5, 30, 12, 1, key="st_n", help="هرچه بیشتر، کندتر.")
-    if st.button("⏱ تحلیل کوتاه‌مدت", key="st_go", use_container_width=True):
+    n_st = st.slider("تعداد ارز", 5, 30, 12, 1, key=f"{prefix}_n", help="هرچه بیشتر، کندتر.")
+    if st.button("⏱ تحلیل کوتاه‌مدت", key=f"{prefix}_go", use_container_width=True):
         base = [r["asset"] for r in res["rows"] if r["asset"] != "طلا"] if res else []
         if not base:
             base = [c["symbol"].upper() for c in ca.nobitex_coin_list(n_st)[0]]
+        if margin_mode:
+            al0 = _allowed()
+            base = [x for x in base if x in al0] + [x for x in sorted(al0) if x not in base]
         bar2 = st.progress(0.0, text="شروع...")
-        if mode.startswith("تعهدی"):
-            allowed0 = ca.MARGIN_COINS | set(extra_margin.upper().split())
-            base = [x for x in base if x in allowed0] + [x for x in sorted(allowed0) if x not in base]
-        st.session_state["st_res"] = run_short(base[:n_st], tfk, use_tv, fee_pct / 100, bar2, cq_key)
-        if not st.session_state.get("usd") or not st.session_state["usd"][0]:
+        st.session_state[f"{prefix}_res"] = run_short(base[:n_st], tfk, use_tv, fee_pct / 100, bar2, cq_key)
+        if not (st.session_state.get("usd") or (None,))[0]:
             st.session_state["usd"] = get_usd()
         bar2.empty()
-        usd, usd_src = st.session_state.get("usd", (None, ""))
-    sres = st.session_state.get("st_res")
-    if sres:
-        if not usd:
-            need_usd_box("st")
-        elif not sres["rows"]:
-            st.markdown('<div class="note">داده‌ی ساعتی دریافت نشد. چند دقیقه بعد دوباره امتحان کن.</div>', unsafe_allow_html=True)
+    sres = st.session_state.get(f"{prefix}_res")
+    if not sres:
+        return
+    usd_ = (st.session_state.get("usd") or (None, ""))[0]
+    if not usd_:
+        need_usd_box(prefix)
+        return
+    if not sres["rows"]:
+        st.markdown('<div class="note">داده‌ی ساعتی دریافت نشد. چند دقیقه بعد دوباره امتحان کن.</div>', unsafe_allow_html=True)
+        return
+    cap_usd = capital / usd_
+    al = _allowed()
+    rows_ = [x for x in sres["rows"] if (not margin_mode) or x["asset"] in al]
+    sides = ("long", "short") if margin_mode else ("long",)
+    strict, soft = [], []
+    for x in rows_:
+        for side in sides:
+            d = x["sig"][side]
+            if d["action"] != "HOLD":
+                strict.append((x, side, d))
+            elif (x.get("soft") or {}).get(side):
+                soft.append((x, side, x["soft"][side]))
+    strict.sort(key=lambda z: -z[2]["conf"])
+    soft.sort(key=lambda z: -z[2]["conf"])
+    plans = [(x, s_, d, _plan_for(margin_mode, cap_usd, risk_pct, d["entry"], d["stop"], s_)) for x, s_, d in strict]
+    plans = [p for p in plans if p[3]]
+    _scale_plans(plans, cap_usd)
+    soft_plans = [(x, s_, d, _plan_for(margin_mode, cap_usd, risk_pct / 2, d["entry"], d["stop"], s_)) for x, s_, d in soft]
+    soft_plans = [p for p in soft_plans if p[3]]
+    nl = sum(1 for p in plans if p[1] == "long")
+    ns_ = sum(1 for p in plans if p[1] == "short")
+    tiles = f'<div class="tile buy"><b>{fa(nl)}</b><small>📈 {"لانگ" if margin_mode else "خرید"}</small></div>'
+    if margin_mode:
+        tiles += f'<div class="tile sell"><b>{fa(ns_)}</b><small>📉 شورت</small></div>'
+    tiles += f'<div class="tile hold"><b>{fa(len(soft_plans))}</b><small>💡 فرصت احتمالی</small></div>'
+    st.markdown(f'<div class="tiles">{tiles}</div>', unsafe_allow_html=True)
+    fee_txt = fa(f"{sres['fee'] * 100:.2f}")
+    st.markdown(f'<div class="chips"><span>🕒 {fa(sres["at"])}</span><span>⏱ بازه: {"۱ ساعته" if sres["tf"] == "1h" else "۴ ساعته"}</span>'
+                f'<span>💸 کارمزد رفت‌وبرگشت: {fee_txt}٪</span></div>', unsafe_allow_html=True)
+    if not plans:
+        st.markdown('<div class="note">🕒 الان هیچ سیگنال مطمئنی نیست. فرصت‌های احتمالی (تایید ناقص) و وضعیت همه‌ی ارزها را پایین ببین؛ '
+                    'معامله‌ی اجباری نکن.</div>', unsafe_allow_html=True)
+
+    def render(x, side, d, pl, key_prefix, soft_mode=False):
+        a = x["a"]
+        btx = a["bts"] if side == "short" else a["bt"]
+        rw = dict(asset=x["asset"], info=a["info"], n=btx["n"], win=btx["win"], tv=x["tv"])
+        if soft_mode:
+            st.markdown(soft_note(d.get("warns", [])), unsafe_allow_html=True)
+        if margin_mode:
+            st.markdown(margin_card(rw, side, d, pl, usd_, cap_usd), unsafe_allow_html=True)
+            tr = dict(a=x["asset"], sd=side, e=d["entry"], s=d["stop"], t=d["target"], q=pl["qty"], lv=pl["lev"], lq=pl["liq"])
         else:
-            cap_usd = capital / usd
-            margin_mode = mode.startswith("تعهدی")
-            items = []
-            for x in sres["rows"]:
-                for side in ("long", "short"):
-                    d = x["sig"][side]
-                    if d["action"] != "HOLD" and (side == "long" or margin_mode) and \
-                            (not margin_mode or x["asset"] in ca.MARGIN_COINS | set(extra_margin.upper().split())):
-                        items.append((x, side, d))
-            items.sort(key=lambda z: -z[2]["conf"])
-            plans = []
-            for x, side, d in items:
-                if margin_mode:
-                    pl = ca.margin_plan(cap_usd, risk_pct, d["entry"], d["stop"], side, lev_cap, max_share / 100)
-                else:
-                    q, v, l = ca.position(cap_usd, risk_pct, d["entry"], d["stop"], max_share / 100)
-                    pl = dict(qty=q, value=v, loss=l)
-                if pl:
-                    plans.append((x, side, d, pl))
-            tot = sum(p[3]["loss"] for p in plans)
-            sc = min(1.0, cap_usd * risk_total / 100 / tot) if tot else 1.0
-            for _, _, _, pl in plans:
-                for k in ("notional", "margin", "qty", "loss", "value"):
-                    if k in pl:
-                        pl[k] *= sc
-            nl = sum(1 for p in plans if p[1] == "long")
-            ns_ = sum(1 for p in plans if p[1] == "short")
-            st.markdown(
-                f'<div class="tiles"><div class="tile buy"><b>{fa(nl)}</b><small>📈 خرید / لانگ</small></div>'
-                f'<div class="tile sell"><b>{fa(ns_)}</b><small>📉 شورت</small></div></div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="chips"><span>🕒 {fa(sres["at"])}</span><span>⏱ بازه: {"۱ ساعته" if sres["tf"] == "1h" else "۴ ساعته"}</span>'
-                        f'<span>💸 کارمزد رفت‌وبرگشت: {fa(f"{sres["fee"] * 100:.2f}")}٪</span></div>', unsafe_allow_html=True)
-            if not plans:
-                st.markdown('<div class="note">🕒 الان هیچ سیگنال کوتاه‌مدت مطمئنی نیست. این یعنی ابزار کار می‌کند؛ '
-                            'معامله‌ی اجباری نکن.</div>', unsafe_allow_html=True)
-            for x, side, d, pl in plans:
-                a = x["a"]
-                btx = a["bts"] if side == "short" else a["bt"]
-                rw = dict(asset=x["asset"], info=a["info"], n=btx["n"], win=btx["win"], tv=x["tv"])
-                if margin_mode:
-                    st.markdown(margin_card(rw, side, d, pl, usd, cap_usd), unsafe_allow_html=True)
-                    tr = dict(a=x["asset"], sd=side, e=d["entry"], s=d["stop"], t=d["target"], q=pl["qty"], lv=pl["lev"], lq=pl["liq"])
-                else:
-                    r2 = dict(rw, price=a["price"], entry=d["entry"], stop=d["stop"], target=d["target"], conf=d["conf"],
-                              qty=pl["qty"], value=pl["value"], loss=pl["loss"])
-                    st.markdown(buy_card(r2, usd, cap_usd), unsafe_allow_html=True)
-                    tr = dict(a=x["asset"], sd="spot", e=d["entry"], s=d["stop"], t=d["target"], q=pl["qty"])
-                st.caption(f"اگر به هدف برسد، سود خالص تقریبی بعد از کارمزد: {fa(f'{d['net'] * 100:.2f}')}٪ از قیمت ورود"
-                           + (" (قبل از اثر اهرم)." if margin_mode else "."))
-                if st.button(f"✅ معامله را باز کردم؛ ثبت ({x['asset']})", key=f"st_{side}_{x['asset']}", use_container_width=True):
-                    add_trade(tr)
-            if plans:
-                st.markdown('<div class="tip">⏰ سیگنال ساعتی بعد از چند ساعت کهنه می‌شود؛ اگر تا آخر همان روز به هدف یا حد ضرر نرسید، ببند. '
-                            'برای تعهدی نوبیتکس طبق اطلاعات منتشرشده، موقعیت تا پایان همان روز معتبر است و بعدش خودکار تمدید می‌شود '
-                            '(با کارمزد و سهم استخر از سود)؛ پس کوتاه‌مدت را قبل از ساعت ۲۴ ببند. '
-                            'قانون روزانه: حداکثر ۳ معامله و اگر ۳٪ سرمایه ضرر کردی، آن روز دیگر معامله نکن.</div>', unsafe_allow_html=True)
+            r2 = dict(rw, price=a["price"], entry=d["entry"], stop=d["stop"], target=d["target"], conf=d["conf"],
+                      qty=pl["qty"], value=pl["value"], loss=pl["loss"])
+            st.markdown(buy_card(r2, usd_, cap_usd), unsafe_allow_html=True)
+            tr = dict(a=x["asset"], sd="spot", e=d["entry"], s=d["stop"], t=d["target"], q=pl["qty"])
+        net_txt = fa(f"{d['net'] * 100:.2f}")
+        st.caption(f"اگر به هدف برسد، سود خالص تقریبی بعد از کارمزد: {net_txt}٪ از قیمت ورود"
+                   + (" (قبل از اثر اهرم)." if margin_mode else "."))
+        if st.button(f"✅ معامله را باز کردم؛ ثبت ({x['asset']})", key=f"{key_prefix}_{side}_{x['asset']}", use_container_width=True):
+            add_trade(tr)
+
+    for x, side, d, pl in plans:
+        render(x, side, d, pl, f"{prefix}_k")
+    if soft_plans:
+        with st.expander(f"💡 فرصت‌های احتمالی با تایید ناقص ({fa(len(soft_plans))})"):
+            st.caption("جهت و شرایط اصلی برقرار است ولی بعضی تاییدهای ثانویه (بک‌تست، TradingView، ...) ناقص‌اند. ریسک این‌ها بیشتر است؛ حجمشان نصف شده.")
+            for x, side, d, pl in soft_plans:
+                render(x, side, d, pl, f"{prefix}_s", True)
+    with st.expander("🗺 وضعیت همه‌ی ارزها (جهت و دلیل نبودن سیگنال)"):
+        mp = []
+        for x in sorted(rows_, key=lambda z: -z["a"]["tech"]):
+            lg, sg_ = x["sig"]["long"], x["sig"]["short"]
+            lt = "✅ سیگنال" if lg["action"] != "HOLD" else (lg["note"] or "امتیاز به آستانه نرسیده")
+            stx = "✅ سیگنال" if sg_["action"] != "HOLD" else (sg_["note"] or "امتیاز به آستانه نرسیده")
+            mp.append(map_row(x["asset"], x["a"]["tech"], lt, stx if margin_mode else "—"))
+        st.markdown("".join(mp), unsafe_allow_html=True)
+    if plans or soft_plans:
+        st.markdown('<div class="tip">⏰ سیگنال ساعتی بعد از چند ساعت کهنه می‌شود؛ اگر تا آخر همان روز به هدف یا حد ضرر نرسید، ببند. '
+                    'برای تعهدی نوبیتکس طبق اطلاعات منتشرشده، موقعیت تا پایان همان روز معتبر است و بعدش خودکار تمدید می‌شود '
+                    '(با کارمزد و سهم استخر از سود)؛ پس کوتاه‌مدت را قبل از ساعت ۲۴ ببند. '
+                    'قانون روزانه: حداکثر ۳ معامله و اگر ۳٪ سرمایه ضرر کردی، آن روز دیگر معامله نکن.</div>', unsafe_allow_html=True)
+
+
+def daily_margin_ui():
+    if not res:
+        st.info("اول «شروع تحلیل» را بزن.")
+        return
+    if not res["rows"]:
+        st.info("داده‌ای دریافت نشد.")
+        return
+    usd_ = (st.session_state.get("usd") or (None, ""))[0]
+    if not usd_:
+        need_usd_box("mar")
+        return
+    rows = res["rows"]
+    cap_usd = capital / usd_
+    allowed = _allowed()
+    st.caption("فقط ارزهای تعهدی تاییدشده (طبق خبرهای منتشرشده): " + "، ".join(sorted(allowed)))
+    longs_all = sorted([r for r in rows if r["action"] == "BUY" and r["asset"] != "طلا"], key=lambda x: -x["conf"])
+    shorts_all = sorted([r for r in rows if r["short"]["action"] == "SHORT"], key=lambda x: -x["short"]["conf"])
+    longs = [r for r in longs_all if r["asset"] in allowed]
+    shorts = [r for r in shorts_all if r["asset"] in allowed]
+    out_l = [r["asset"] for r in longs_all if r["asset"] not in allowed]
+    out_s = [r["asset"] for r in shorts_all if r["asset"] not in allowed]
+    plans = []
+    for r in longs:
+        pl = ca.margin_plan(cap_usd, risk_pct, r["entry"], r["stop"], "long", lev_cap, max_share / 100)
+        if pl:
+            plans.append((r, "long", r, pl))
+    for r in shorts:
+        sg = r["short"]
+        pl = ca.margin_plan(cap_usd, risk_pct, sg["entry"], sg["stop"], "short", lev_cap, max_share / 100)
+        if pl:
+            plans.append((r, "short", sg, pl))
+    _scale_plans(plans, cap_usd)
+    soft_plans = []
+    for r in rows:
+        if r["asset"] not in allowed or r["asset"] == "طلا":
+            continue
+        for side, sg in (r.get("soft") or {}).items():
+            if (side == "long" and r["action"] == "BUY") or (side == "short" and r["short"]["action"] == "SHORT"):
+                continue
+            pl = ca.margin_plan(cap_usd, risk_pct / 2, sg["entry"], sg["stop"], side, lev_cap, max_share / 100)
+            if pl:
+                soft_plans.append((r, side, sg, pl))
+    soft_plans.sort(key=lambda z: -z[2]["conf"])
+    st.markdown(
+        f'<div class="tiles"><div class="tile buy"><b>{fa(len(longs))}</b><small>📈 لانگ</small></div>'
+        f'<div class="tile sell"><b>{fa(len(shorts))}</b><small>📉 شورت</small></div>'
+        f'<div class="tile hold"><b>{fa(len(soft_plans))}</b><small>💡 فرصت احتمالی</small></div></div>', unsafe_allow_html=True)
+    if not plans:
+        st.markdown('<div class="note">🕒 الان هیچ سیگنال تعهدی مطمئنی نیست. فرصت‌های احتمالی و «نقشه‌ی ارزها» را پایین ببین؛ '
+                    'شورت از لانگ هم سخت‌گیرانه‌تر است.</div>', unsafe_allow_html=True)
+    for r, side, sg, pl in plans:
+        st.markdown(margin_card(r, side, sg, pl, usd_, cap_usd), unsafe_allow_html=True)
+        if st.button(f"✅ پوزیشن را باز کردم؛ ثبت در «معاملات من» ({r['asset']} {'لانگ' if side == 'long' else 'شورت'})",
+                     key=f"m_{side}_{r['asset']}", use_container_width=True):
+            add_trade(dict(a=r["asset"], sd=side, e=sg["entry"], s=sg["stop"], t=sg["target"], q=pl["qty"], lv=pl["lev"], lq=pl["liq"]))
+    if soft_plans:
+        with st.expander(f"💡 فرصت‌های احتمالی با تایید ناقص ({fa(len(soft_plans))})"):
+            st.caption("جهت، فاندامنتال و هم‌جهتی روزانه/هفتگی برقرار است ولی بعضی تاییدهای ثانویه ناقص‌اند. ریسک بیشتر؛ حجم نصف شده.")
+            for r, side, sg, pl in soft_plans:
+                st.markdown(soft_note(sg.get("warns", [])), unsafe_allow_html=True)
+                st.markdown(margin_card(r, side, sg, pl, usd_, cap_usd), unsafe_allow_html=True)
+                if st.button(f"✅ ثبت ({r['asset']} {'لانگ' if side == 'long' else 'شورت'})", key=f"ms_{side}_{r['asset']}",
+                             use_container_width=True):
+                    add_trade(dict(a=r["asset"], sd=side, e=sg["entry"], s=sg["stop"], t=sg["target"], q=pl["qty"], lv=pl["lev"], lq=pl["liq"]))
+    with st.expander("🗺 نقشه‌ی ارزهای تعهدی: بالا می‌رود یا پایین؟"):
+        st.caption("جهت هر ارز، دلیل نبودن سیگنال، و سطح‌هایی که اگر شکسته شوند احتمال سیگنال بیشتر می‌شود (کندل روزانه).")
+        mp = []
+        for r in sorted([x for x in rows if x["asset"] in allowed and x["asset"] != "طلا"],
+                        key=lambda z: -(0.6 * z["dscore"] + 0.4 * z["wscore"])):
+            tech_ = 0.6 * r["dscore"] + 0.4 * r["wscore"]
+            lt = "✅ سیگنال" if r["action"] == "BUY" else (r["note"] or "امتیاز به آستانه نرسیده")
+            stx = "✅ سیگنال" if r["short"]["action"] == "SHORT" else (r["short"]["note"] or "امتیاز به آستانه نرسیده")
+            lvl = r.get("lv") or {}
+            trig = (f'لانگ: اگر بالای {num(lvl["hi20"] * usd_)} بسته شد · شورت: اگر زیر {num(lvl["lo20"] * usd_)} بسته شد' if lvl else "")
+            mp.append(map_row(r["asset"], tech_, lt, stx, trig))
+        st.markdown("".join(mp) or "—", unsafe_allow_html=True)
+    if plans or soft_plans:
+        st.caption("قیمت لیکوئید و مارجین تقریبی‌اند؛ عدد دقیق (به‌همراه هزینه‌ی نگهداری پوزیشن) را در صرافی خودت ببین. "
+                   "حد ضرر را همان لحظه ثبت کن و پوزیشن را بی‌حد ضرر رها نکن.")
+    if out_l or out_s:
+        with st.expander(f"🚫 سیگنال‌های خارج از ارزهای تعهدی تاییدشده ({fa(len(out_l) + len(out_s))})"):
+            st.caption("این ارزها سیگنال دارند ولی در فهرست تعهدی تاییدشده نیستند؛ شاید در صرافی تعهدی نداشته باشند. اگر داشتند، در تنظیمات پیشرفته اضافه‌شان کن.")
+            st.markdown("".join(f'<div class="rowl"><b>{esc(x)}</b><span>لانگ</span></div>' for x in out_l) +
+                        "".join(f'<div class="rowl"><b>{esc(x)}</b><span>شورت</span></div>' for x in out_s), unsafe_allow_html=True)
+
+
+with t_st:
+    st.markdown('<div class="note">⏱ <b>اسپات کوتاه‌مدت</b> (فقط خرید و فروش معمولی، بدون اهرم). معامله‌ی ساعتی و روزانه سخت‌ترین نوع معامله است: '
+                'کارمزد و نوسان‌های تصادفی سهم بزرگی از سود را می‌خورند و بیشتر معامله‌گران خرد در آن ضرر می‌کنند. این بخش فقط سیگنال‌هایی می‌دهد '
+                'که در گذشته <b>بعد از کارمزد</b> هم جواب داده‌اند. برای لانگ و شورت با اهرم، تب «⚡ تعهدی» را باز کن.</div>', unsafe_allow_html=True)
+    _ev = event_banner()
+    if _ev:
+        st.markdown(_ev, unsafe_allow_html=True)
+    short_ui("sp", False)
 
 with t_mar:
     st.markdown('<div class="note">⚠️ معامله‌ی تعهدی (اهرمی) ریسک بسیار بیشتری از اسپات دارد: با اهرم، ضرر هم چند برابر می‌شود '
                 'و اگر قیمت به «قیمت لیکوئید» برسد، کل مارجین از دست می‌رود. اهرم پیشنهادی این ابزار عمداً پایین است و '
-                'حد ضرر خیلی زودتر از لیکوئید فعال می‌شود. اگر با تعهدی آشنا نیستی، اول تب «راهنما» را بخوان.</div>',
-                unsafe_allow_html=True)
-    if not res:
-        st.info("اول «شروع تحلیل» را بزن.")
-    elif not res["rows"]:
-        st.info("داده‌ای دریافت نشد.")
-    elif not usd:
-        need_usd_box("mar")
+                'حد ضرر خیلی زودتر از لیکوئید فعال می‌شود. اگر با تعهدی آشنا نیستی، اول تب «راهنما» را بخوان.</div>', unsafe_allow_html=True)
+    hz = st.radio("افق معامله", ["چنددروزه (کندل روزانه)", "ساعتی تا یک‌روزه (کندل ۱ و ۴ ساعته)"], key="mg_hz")
+    st.caption("چنددروزه: پوزیشن چند روز می‌ماند و هزینه‌ی تمدید روزانه دارد. ساعتی: همان روز ببند. هر دو «لانگ» (اگر بالا می‌رود) و «شورت» (اگر پایین می‌آید) می‌دهند.")
+    _ev = event_banner()
+    if _ev:
+        st.markdown(_ev, unsafe_allow_html=True)
+    if hz.startswith("ساعتی"):
+        short_ui("mg", True)
     else:
-        rows = res["rows"]
-        cap_usd = capital / usd
-        allowed = ca.MARGIN_COINS | set(extra_margin.upper().split())
-        longs_all = sorted([r for r in rows if r["action"] == "BUY" and r["asset"] != "طلا"], key=lambda x: -x["conf"])
-        shorts_all = sorted([r for r in rows if r["short"]["action"] == "SHORT"], key=lambda x: -x["short"]["conf"])
-        longs = [r for r in longs_all if r["asset"] in allowed]
-        shorts = [r for r in shorts_all if r["asset"] in allowed]
-        out_l = [r["asset"] for r in longs_all if r["asset"] not in allowed]
-        out_s = [r["asset"] for r in shorts_all if r["asset"] not in allowed]
-        _ev = event_banner()
-        if _ev:
-            st.markdown(_ev, unsafe_allow_html=True)
-        st.caption("فقط ارزهای تعهدی تاییدشده (طبق خبرهای منتشرشده): " + "، ".join(sorted(allowed)))
-        plans = []
-        for r in longs:
-            pl = ca.margin_plan(cap_usd, risk_pct, r["entry"], r["stop"], "long", lev_cap, max_share / 100)
-            if pl:
-                plans.append((r, "long", r, pl))
-        for r in shorts:
-            sg = r["short"]
-            pl = ca.margin_plan(cap_usd, risk_pct, sg["entry"], sg["stop"], "short", lev_cap, max_share / 100)
-            if pl:
-                plans.append((r, "short", sg, pl))
-        tot = sum(p[3]["loss"] for p in plans)
-        sc = min(1.0, cap_usd * risk_total / 100 / tot) if tot else 1.0
-        for _, _, _, pl in plans:
-            for k in ("notional", "margin", "qty", "loss"):
-                pl[k] *= sc
-        st.markdown(
-            f'<div class="tiles"><div class="tile buy"><b>{fa(len(longs))}</b><small>📈 لانگ</small></div>'
-            f'<div class="tile sell"><b>{fa(len(shorts))}</b><small>📉 شورت</small></div></div>', unsafe_allow_html=True)
-        if not plans:
-            st.markdown('<div class="note">🕒 الان هیچ سیگنال تعهدی مطمئنی نیست. شورت از لانگ هم سخت‌گیرانه‌تر است '
-                        '(روند نزولی، بک‌تست مخصوص شورت، تایید TradingView و نبودن ترس شدید).</div>', unsafe_allow_html=True)
-        for r, side, sg, pl in plans:
-            st.markdown(margin_card(r, side, sg, pl, usd, cap_usd), unsafe_allow_html=True)
-            if st.button(f"✅ پوزیشن را باز کردم؛ ثبت در «معاملات من» ({r['asset']} {'لانگ' if side == 'long' else 'شورت'})",
-                         key=f"m_{side}_{r['asset']}", use_container_width=True):
-                add_trade(dict(a=r["asset"], sd=side, e=sg["entry"], s=sg["stop"], t=sg["target"], q=pl["qty"],
-                               lv=pl["lev"], lq=pl["liq"]))
-        if plans:
-            st.caption("قیمت لیکوئید و مارجین تقریبی‌اند؛ عدد دقیق (به‌همراه هزینه‌ی نگهداری پوزیشن) را در صرافی خودت ببین. "
-                       "حد ضرر را همان لحظه ثبت کن و پوزیشن را بی‌حد ضرر رها نکن.")
-        if out_l or out_s:
-            with st.expander(f"🚫 سیگنال‌های خارج از ارزهای تعهدی تاییدشده ({fa(len(out_l) + len(out_s))})"):
-                st.caption("این ارزها سیگنال دارند ولی در فهرست تعهدی تاییدشده نیستند؛ شاید در صرافی تعهدی نداشته باشند. اگر داشتند، در تنظیمات پیشرفته اضافه‌شان کن.")
-                st.markdown("".join(f'<div class="rowl"><b>{esc(x)}</b><span>لانگ</span></div>' for x in out_l) +
-                            "".join(f'<div class="rowl"><b>{esc(x)}</b><span>شورت</span></div>' for x in out_s), unsafe_allow_html=True)
+        daily_margin_ui()
 
 with t_tr:
     trades = st.session_state["trades"]
@@ -1391,13 +1558,15 @@ def guide():
 `requirements-scan.txt` و `.github/workflows/scan.yml`.
 
 **راه‌اندازی (یک‌بار):**
-1. **ساخت ربات:** در تلگرام یا «بله» به @BotFather پیام بده، ربات بساز و **توکن** را بگیر. به ربات خودت یک پیام بده.
-   شناسه‌ی چت (chat id) را از ربات‌های مثل @userinfobot بگیر. (بله بدون VPN کار می‌کند؛ تلگرام معمولاً نیاز به VPN دارد.)
-   جایگزین: اپ **ntfy** و یک نام موضوع دلخواه.
+1. **ساخت ربات در «بله» (بدون VPN):** در بله به **@botfather** پیام بده، یک ربات بساز و **توکن** را بگیر. بعد به ربات خودت برو و «شروع» (/start) را بزن.
+   سپس در Safari این آدرس را باز کن (به‌جای TOKEN توکن را بگذار): `https://tapi.bale.ai/botTOKEN/getUpdates`
+   در جوابی که می‌آید دنبال `"chat":{"id":` بگرد؛ عدد جلویش **شناسه‌ی چت** (CHAT_ID) توست.
+   **اگر پیام نیامد:** ممکن است بله از سرورهای خارج از ایران (که GitHub از آن‌ها اجرا می‌شود) جواب ندهد؛ آن‌وقت تلگرام (@BotFather) یا اپ **ntfy** (یک نام موضوع دلخواه) را امتحان کن.
 2. در GitHub مخزن: **Settings ← Secrets and variables ← Actions ← New repository secret** و این‌ها را بساز:
-   `TELEGRAM_TOKEN` و `TELEGRAM_CHAT_ID` (یا `BALE_TOKEN` و `BALE_CHAT_ID` یا `NTFY_TOPIC`)،
+   `BALE_TOKEN` و `BALE_CHAT_ID` (یا `TELEGRAM_TOKEN` و `TELEGRAM_CHAT_ID` یا `NTFY_TOPIC`)،
    `CAPITAL_TOMAN` (سرمایه)، `USD_RATE` (نرخ تتر امروز) و در صورت تمایل `RISK_PCT`، `FEE_PCT`، `MAX_LEV`، `MODE` (`spot` یا `margin`).
-3. سه فایل بالا را در مخزن آپلود کن (فایل workflow را با **Add file ← Create new file** و نام `.github/workflows/scan.yml` بساز).
+3. `scan.py` و `requirements-scan.txt` را با **Upload files** آپلود کن. فایل workflow را باید با **Add file ← Create new file** بسازی: در کادر نام بنویس `.github/workflows/scan.yml` (با اسلش پوشه ساخته می‌شود) و متن `scan.yml` را داخلش paste کن.
+   اگر می‌خواهی «فرصت‌های احتمالی (تایید ناقص)» هم اعلان شوند، Secret به نام `ALERT_SOFT` با مقدار `1` بساز.
 4. تب **Actions** را باز کن، فعالش کن و یک بار **Run workflow** را بزن. اگر پیام «اسکنر فعال شد» نیامد، لاگ را ببین.
 
 **نکته‌ها:** نرخ تتر را گاهی در `USD_RATE` به‌روز کن. سیگنال یک ارز تا ۶ ساعت تکرار نمی‌شود. اگر داده‌ای نگیرد، یک پیام خطا می‌فرستد.
@@ -1448,6 +1617,17 @@ def guide():
 ۵. استراتژی‌های کلاسیک را روی داده‌ی واقعی BTC و ETH آزمون می‌کند تا ببینی بازده و بیشترین افتشان چقدر بوده است.
 
 اگر روند بازار نزولی باشد، سهم بخش‌های پرریسک کم و نقد زیاد می‌شود. مبتدی‌ها تعهدی و کوتاه‌مدت نمی‌گیرند. این چارچوب عمومی است، نه تضمین سود.
+""")
+
+    with st.expander("🧩 فرق تب‌ها چیست؟ (چرا تعهدی یک‌جاست)"):
+        st.markdown("""
+- **📊 اسپات:** سیگنال‌های **خرید روزانه و هفتگی** (سوینگ)؛ خرید معمولی بدون اهرم.
+- **🧭 استراتژی:** سرمایه‌ات را تقسیم می‌کند و برای هر استراتژی می‌گوید **کدام ارز، در چه قیمتی، با چه مبلغی**.
+- **⏱ کوتاه‌مدت (اسپات):** سیگنال‌های **ساعتی و ۴ ساعته** برای خرید معمولی (بدون اهرم و بدون شورت).
+- **⚡ تعهدی:** **تنها جای لانگ و شورت با اهرم.** بالای تب انتخاب می‌کنی که «چنددروزه» (کندل روزانه) باشد یا «ساعتی تا یک‌روزه» (کندل ۱ و ۴ ساعته).
+  اگر ارزی بالا می‌رود «لانگ» و اگر پایین می‌آید «شورت» پیشنهاد می‌شود؛ اگر سیگنال مطمئن نباشد، «فرصت احتمالی» با ریسک نصف و «نقشه‌ی ارزها» نشان داده می‌شود.
+- **📒 معاملات من:** معامله‌هایی که واقعاً باز کردی و پیگیری‌شان.
+- **🔎 جزئیات:** دلیل هر عدد برای یک ارز.
 """)
 
     st.markdown("#### 📚 فرهنگ اصطلاحات")

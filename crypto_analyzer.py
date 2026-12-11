@@ -148,7 +148,11 @@ def analyze(df):
                 downtrend=bool(downtrend_series(df).iloc[-1]),
                 chg7=float(c.iloc[-1] / c.iloc[-8] - 1) if len(c) > 8 else 0.0)
     return dict(tech=tech, d=d_score, w=w_score, price=live,
-                atr=atr(df).iloc[-1], bt=backtest(df), bts=backtest(df, short=True), info=info)
+                atr=atr(df).iloc[-1], bt=backtest(df), bts=backtest(df, short=True), info=info,
+                lv=dict(ema20=float(ema(c, 20).iloc[-1]), ema50=float(e50), ema200=float(e200),
+                        hi55=float(c.iloc[-55:].max()), hi20=float(df.high.iloc[-20:].max()),
+                        lo20=float(c.iloc[-20:].min()), lo10=float(df.low.iloc[-10:].min()),
+                        ret90=float(c.iloc[-1] / c.iloc[-91] - 1) if len(c) > 91 else None))
 
 
 # ---------------- فاندامنتال و خبر ----------------
@@ -846,6 +850,55 @@ def strategy_backtest(df, fee=FEE_RT / 2, warm=200):
         entries = int(((pw.diff() > 0) & (pw == 1)).sum() + (1 if pw.iloc[0] == 1 else 0))
         out.append(dict(name=name, total=float(eq[-1] - 1), mdd=_mdd(eq), trades=entries, exposure=float(pw.mean()),
                         days=int(len(pw))))
+    return out
+
+
+def _soft_warns(a, side, tv, fg, ctx, intraday=False):
+    """تاییدهای ثانویه‌ای که ناقص‌اند (برای «فرصت احتمالی»)."""
+    sh = side == "short"
+    bt = a["bts"] if sh else a["bt"]
+    w = []
+    if not bt["reliable"]:
+        w.append("بک‌تست این ارز هنوز قابل اعتماد نیست")
+    if tv is not None and ((tv > -0.5) if sh else (tv < 0.5)):
+        w.append("TradingView تایید نکرده")
+    if fg is not None and ((fg < 20) if sh else (fg > 80)):
+        w.append("ترس و طمع خلاف جهت است")
+    c = ctx or {}
+    z = c.get("onchain_z")
+    if z is not None and ((z < -1.0) if sh else (z > 1.0)):
+        w.append("آنچین خلاف جهت است")
+    f = c.get("funding")
+    if intraday and f is not None and ((f < -0.0003) if sh else (f > 0.0005)):
+        w.append("فاندینگ نشان‌دهنده‌ی ازدحام است")
+    return w
+
+
+def _relax(a):
+    return dict(a, bt=dict(a["bt"], reliable=True), bts=dict(a["bts"], reliable=True))
+
+
+def relaxed_daily(a, fund, news, tv=None, fg=None, ctx=None):
+    """فرصت احتمالی روزانه: فیلترهای اصلی (روند، فاندامنتال، هم‌جهتی، آستانه‌ی امتیاز) برقرارند ولی بعضی تاییدهای ثانویه ناقص است."""
+    a2, out = _relax(a), {}
+    d = decide(a2, fund, news, None, None, None)
+    if d["action"] == "BUY":
+        w = _soft_warns(a, "long", tv, fg, ctx)
+        out["long"] = dict(d, warns=w, conf=max(20, 60 - 10 * len(w)))
+    s = decide_short(a2, fund, news, None, None, None)
+    if s["action"] == "SHORT":
+        w = _soft_warns(a, "short", tv, fg, ctx)
+        out["short"] = dict(s, warns=w, conf=max(20, 60 - 10 * len(w)))
+    return out
+
+
+def relaxed_intraday(a, tv=None, fg=None, fee=FEE_RT, ctx=None):
+    a2, out = _relax(a), {}
+    d = decide_intraday(a2, None, None, fee, {"event": (ctx or {}).get("event")})
+    for side, sg in d.items():
+        if sg["action"] != "HOLD":
+            w = _soft_warns(a, side, tv, fg, ctx, intraday=True)
+            out[side] = dict(sg, warns=w, conf=max(20, 60 - 10 * len(w)))
     return out
 
 

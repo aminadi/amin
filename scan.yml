@@ -32,6 +32,7 @@ jobs:
           CRYPTOQUANT_KEY: ${{ secrets.CRYPTOQUANT_KEY }}
           EXTRA_MARGIN: ${{ secrets.EXTRA_MARGIN }}
           EXTRA_EVENTS: ${{ secrets.EXTRA_EVENTS }}
+          ALERT_SOFT: ${{ secrets.ALERT_SOFT }}
           FIRST_RUN_PING: "1"
       - name: save state
         run: |

@@ -68,19 +68,22 @@ def load_state():
 
 def build_message(sym, side, sg, a):
     word = {"long": "خرید / لانگ", "short": "شورت"}[side]
-    lines = [f"🔔 سیگنال {word} — {sym}", f"بازه: {TF} | اطمینان: {sg['conf']}٪",
+    soft = bool(sg.get("warns") is not None and sg.get("soft"))
+    risk = RISK / 2 if soft else RISK
+    head = f"💡 فرصت احتمالی (تایید ناقص: {'؛ '.join(sg.get('warns', []))}) — {word} — {sym}" if soft else f"🔔 سیگنال {word} — {sym}"
+    lines = [head, f"بازه: {TF} | اطمینان: {sg['conf']}٪" + (" | حجم نصف" if soft else ""),
              f"ورود: {money(sg['entry'])}", f"🛑 حد ضرر: {money(sg['stop'])}", f"🎯 هدف: {money(sg['target'])}",
              f"سود خالص احتمالی (بعد از کارمزد): {sg['net'] * 100:.2f}٪"]
     if CAPITAL and USD:
         cap = CAPITAL / USD
         if MODE == "margin":
-            pl = ca.margin_plan(cap, RISK, sg["entry"], sg["stop"], side, LEV, 0.20)
+            pl = ca.margin_plan(cap, risk, sg["entry"], sg["stop"], side, LEV, 0.20)
             if pl:
                 lines += [f"اهرم پیشنهادی: {pl['lev']}×", f"مارجین: {money(pl['margin'])}",
                           f"ارزش پوزیشن: {money(pl['notional'])} (≈ {n(pl['qty'])} واحد {sym})",
                           f"☠️ لیکوئید تقریبی: {money(pl['liq'])}", f"⚠️ حداکثر زیان: {money(pl['loss'])}"]
         else:
-            q, v, l = ca.position(cap, RISK, sg["entry"], sg["stop"], 0.20)
+            q, v, l = ca.position(cap, risk, sg["entry"], sg["stop"], 0.20)
             lines += [f"مبلغ ورود: {money(v)} (≈ {n(q)} واحد {sym})", f"⚠️ حداکثر زیان: {money(l)}"]
     else:
         lines.append("برای مبلغ ورود، CAPITAL_TOMAN و USD_RATE را در Secrets بگذار.")
@@ -106,13 +109,18 @@ def main():
             tv = ca.tv_reco(sym, tf=TF)
             cx = dict(event=blk, funding=ca.funding_rate(sym), onchain_z=onc.get(sym))
             d = ca.decide_intraday(a, tv, fg, FEE, cx)
+            soft_d = ca.relaxed_intraday(a, tv, fg, FEE, cx) if env("ALERT_SOFT") == "1" else {}
             for side in ("long", "short"):
                 if side == "short" and MODE != "margin":
                     continue
                 sg = d[side]
+                is_soft = False
                 if sg["action"] == "HOLD":
-                    continue
-                key = f"{sym}:{side}:{TF}"
+                    if side in soft_d:
+                        sg, is_soft = dict(soft_d[side], soft=True), True
+                    else:
+                        continue
+                key = f"{sym}:{side}:{TF}" + (":soft" if is_soft else "")
                 if now - state.get(key, 0) < COOLDOWN:
                     continue
                 if send(build_message(sym, side, sg, a)):
