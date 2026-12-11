@@ -16,7 +16,8 @@ st.set_page_config(page_title="دستیار تحلیل بازار", page_icon="�
                    initial_sidebar_state="collapsed")
 
 _NEED = ["macro_mood", "analyze_tf", "decide_intraday", "margin_plan", "MARGIN_COINS", "events_ahead",
-         "cq_onchain", "funding_rate", "news_hits", "dev_data", "fund_analysis"]
+         "cq_onchain", "funding_rate", "news_hits", "dev_data", "fund_analysis",
+         "relaxed_daily", "relaxed_intraday", "strategy_backtest"]
 _MISSING = [x for x in _NEED if not hasattr(ca, x)]
 if _MISSING:
     st.error("فایل crypto_analyzer.py در GitHub قدیمی است. نسخه‌ی جدید را هم‌راه app.py آپلود و Commit کن، "
